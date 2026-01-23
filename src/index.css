@@ -1,0 +1,6 @@
+@import "tailwindcss";
+
+/* If you have custom base/utilities, they go below */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
