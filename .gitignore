@@ -12,6 +12,7 @@ dist
 dist-ssr
 netlify
 .netlify
+netlify.toml
 *.local
 
 # Editor directories and files
