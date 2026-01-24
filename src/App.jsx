@@ -25,6 +25,11 @@ import {
   ListFilter,
   CheckCircle, // Added CheckCircle for Toast
 } from "lucide-react";
+import { unified } from "unified";
+import rehypeParse from "rehype-parse";
+import rehypeRemark from "rehype-remark";
+import remarkGfm from "remark-gfm";
+import remarkStringify from "remark-stringify";
 
 /* ==================================================================================
  * CONSTANTS & SPECIFICATION
@@ -401,6 +406,238 @@ const EndpointIntelliSense = {
   },
 };
 
+/**
+ * Creates a UnifiedJS (rehype-remark) handler for non-text content.
+ * * @param {string} baseUrl - The base URL of the page for resolving relative paths.
+ * @returns {function} A handler function compatible with rehype-remark options.handlers
+ */
+const createNonTextHandler = (baseUrl) => {
+  // --- Helpers ---
+  const resolve = (url) => {
+    if (!url || typeof url !== "string") return null;
+    try {
+      return new URL(url, baseUrl).href;
+    } catch (e) {
+      return url;
+    }
+  };
+
+  const getInnerText = (node) => {
+    if (!node) return "";
+    if (node.type === "text") return node.value || "";
+    if (node.children && Array.isArray(node.children)) {
+      return node.children.map(getInnerText).join("");
+    }
+    return "";
+  };
+
+  const getMeta = (props) => {
+    if (!props) return null;
+    const dataProps = {};
+    Object.keys(props).forEach((key) => {
+      if (key.startsWith("data")) dataProps[key] = props[key];
+    });
+    return Object.keys(dataProps).length > 0 ? JSON.stringify(dataProps) : null;
+  };
+
+  const getSource = (props) => {
+    if (!props) return null;
+    let src = props.src || props.data || props.currentSrc;
+
+    // Lazy Load Heuristic
+    const isPlaceholder = !src || (src.startsWith("data:") && src.length < 100);
+    if (isPlaceholder) {
+      src =
+        props["data-src"] ||
+        props.dataset?.src ||
+        props["data-original"] ||
+        props.dataset?.original ||
+        props["data-lazy"] ||
+        props.dataset?.lazy ||
+        src;
+    }
+    return resolve(src);
+  };
+
+  const strategies = {
+    media: (node, props) => {
+      let src = getSource(props);
+      // Fallback to <source> children
+      if (!src && node.children) {
+        const sourceNode = node.children.find((c) => c.tagName === "source");
+        if (sourceNode?.properties) src = getSource(sourceNode.properties);
+      }
+
+      let transcript = null;
+      if (node.children) {
+        const track = node.children.find(
+          (c) => c.tagName === "track" && c.properties?.kind === "subtitles",
+        );
+        if (track?.properties?.src) transcript = resolve(track.properties.src);
+      }
+
+      return {
+        src,
+        poster: resolve(props.poster),
+        controls: props.controls ? "true" : "false",
+        autoplay: props.autoplay ? "true" : "false",
+        loop: props.loop ? "true" : "false",
+        muted: props.muted ? "true" : "false",
+        transcript,
+      };
+    },
+    img: (node, props) => ({
+      src: getSource(props),
+      alt: props.alt || props["aria-label"] || props.title,
+    }),
+    embed: (node, props) => ({
+      src: getSource(props),
+      title: props.title,
+      fallback: node.tagName === "object" ? getInnerText(node) : props.title,
+    }),
+    svg: (node, props) => {
+      let title = props.title;
+      if (!title && node.children) {
+        const titleNode = node.children.find((c) => c.tagName === "title");
+        if (titleNode) title = getInnerText(titleNode);
+      }
+      return {
+        src: null,
+        role: props.role,
+        alt: props["aria-label"] || title,
+        fallback: getInnerText(node).trim(),
+      };
+    },
+    canvas: (node, props) => ({
+      alt: props["aria-label"] || props.title || props.alt,
+      fallback: getInnerText(node).trim(),
+    }),
+  };
+
+  return (state, node) => {
+    if (!node) return null;
+
+    let tagName = (node.tagName || "").toLowerCase();
+    let targetNode = node;
+
+    // Handle Picture tag flattening
+    if (tagName === "picture") {
+      const imgChild = node.children?.find((c) => c.tagName === "img");
+      if (imgChild) {
+        targetNode = imgChild;
+        tagName = "img";
+      } else {
+        return null;
+      }
+    }
+
+    const props = targetNode.properties || {};
+    let attributes = {};
+
+    // Routing Logic
+    if (tagName === "img") attributes = strategies.img(targetNode, props);
+    else if (["video", "audio"].includes(tagName))
+      attributes = strategies.media(targetNode, props);
+    else if (["iframe", "embed", "object"].includes(tagName))
+      attributes = strategies.embed(targetNode, props);
+    else if (tagName === "svg") attributes = strategies.svg(targetNode, props);
+    else if (tagName === "canvas")
+      attributes = strategies.canvas(targetNode, props);
+    else attributes = { src: getSource(props) }; // Generic fallback
+
+    attributes.type = tagName;
+    if (!attributes.meta) attributes.meta = getMeta(props);
+
+    // Clean empty values
+    Object.keys(attributes).forEach((key) => {
+      if (!attributes[key]) delete attributes[key];
+    });
+
+    // Ghost Check
+    const hasIdentity =
+      attributes.src ||
+      attributes.alt ||
+      attributes.fallback ||
+      attributes.title;
+    if (!hasIdentity && tagName !== "svg") return null;
+
+    // Serialize
+    const attrString = Object.entries(attributes)
+      .map(([key, val]) => {
+        // Turncate condition
+        if (key === "src") {
+          if (val && val.startsWith("data:")) {
+            val = val.substring(0, val.indexOf(",") + 9) + "...";
+          } else if (val && val.length > 512) {
+            val = val.substring(0, 512) + "...";
+          }
+        } else if (key === "alt") {
+          let v = (val || "").replace(/"/g, "'");
+          if (val.length > 512) val = v.substring(0, 512) + "...";
+        }
+
+        return `${key}="${String(val).replace(/"/g, "&quot;")}"`;
+      })
+      .join(" ");
+
+    return {
+      type: "html",
+      value: `\n[non-text-content ${attrString}]\n`,
+    };
+  };
+};
+
+/**
+ * Converts a sanitized HTML body string into structured, unambiguous Markdown.
+ * * Capabilities:
+ * - Parses HTML fragments (stripped body).
+ * - Handles GFM Tables, Strikethrough, and Tasklists.
+ * - flattens complex media (Video, Canvas, Iframe) into [non-text-content] tags.
+ * - Enforces specific Markdown formatting rules for consistency.
+ * * @param {string} html - The stripped HTML body content.
+ * @param {string} baseUrl - The URL of the page (for resolving relative links).
+ * @returns {Promise<string>} The processed Markdown string.
+ */
+async function htmlToMarkdown(htmlString, baseUrl) {
+  if (!htmlString || typeof htmlString !== "string") return "";
+
+  const nonTextHandler = createNonTextHandler(baseUrl);
+
+  const processor = unified()
+    .use(rehypeParse, { fragment: true, emitParseErrors: false })
+    .use(rehypeRemark, {
+      handlers: {
+        img: nonTextHandler,
+        video: nonTextHandler,
+        audio: nonTextHandler,
+        iframe: nonTextHandler,
+        embed: nonTextHandler,
+        object: nonTextHandler,
+        picture: nonTextHandler,
+        svg: nonTextHandler,
+        canvas: nonTextHandler,
+      },
+      newlines: true,
+    })
+    .use(remarkGfm)
+    .use(remarkStringify, {
+      bullet: "-",
+      incrementListMarker: true,
+      listItemIndent: "one",
+      fence: "`",
+      fences: true,
+      strong: "*",
+      emphasis: "_",
+      rule: "-", // Use hyphens for horizontal rules (---)
+      ruleSpaces: false, // "---" instead of "- - -"
+      tableCellPadding: true,
+      tablePipeAlign: true,
+    });
+
+  const result = await processor.process(htmlString);
+  return String(result).trim();
+}
+
 /* ==================================================================================
  * CUSTOM HOOK: CRAWLER ENGINE
  * ================================================================================== */
@@ -454,7 +691,7 @@ const useWebIngestCrawler = () => {
   };
 
   // --- DOM Extraction Layer ("The Smart Race") ---
-  const renderAndExtract = (htmlContent, baseUrl, waitSeconds) => {
+  const renderAndExtract = async (htmlContent, baseUrl, waitSeconds) => {
     return new Promise((resolve) => {
       const iframe = document.createElement("iframe");
       Object.assign(iframe.style, {
@@ -509,94 +746,36 @@ const useWebIngestCrawler = () => {
           [
             "script",
             "style",
-            "iframe",
             "noscript",
-            "svg",
             "nav",
             "footer",
             "link",
             "meta",
+            "header",
           ].forEach((tag) => {
             doc.querySelectorAll(tag).forEach((el) => el.remove());
           });
 
           let markdown = "";
-          const isBlock = (t) =>
-            [
-              "h1",
-              "h2",
-              "h3",
-              "h4",
-              "h5",
-              "p",
-              "div",
-              "section",
-              "article",
-              "main",
-              "header",
-              "ul",
-              "ol",
-              "li",
-              "table",
-              "tr",
-            ].includes(t);
 
-          const formatNonText = (src, comment) => {
-            let u = "unidentified";
-            if (src && src.startsWith("data:"))
-              u = src.substring(0, src.indexOf(",") + 9) + "...";
-            else
-              try {
-                u = new URL(src, baseUrl).href;
-              } catch (e) {
-                u = src;
-              }
-            let c = (comment || "").replace(/"/g, "'");
-            if (c.length > 140) c = c.substring(0, 140) + "...";
-            return { url: u, comment: c };
-          };
-
-          const walk = (node) => {
-            if (node.nodeType === 3) {
-              const t = node.nodeValue.replace(/\s+/g, " ");
-              if (t.trim()) markdown += t;
-            } else if (node.nodeType === 1) {
-              const t = node.tagName.toLowerCase();
-              if (isBlock(t)) markdown += "\n";
-              if (t === "h1") markdown += "# ";
-              else if (t === "h2") markdown += "## ";
-              else if (t === "li") markdown += "- ";
-              else if (t === "br") markdown += "\n";
-
-              if (t === "img" || t === "video") {
-                const src = node.getAttribute("src");
-                if (src) {
-                  const meta = formatNonText(
-                    src,
-                    node.getAttribute("alt") || (t === "video" ? "Video" : ""),
-                  );
-                  markdown += `\n[non-text-content type="${t}" url="${meta.url}" comment="${meta.comment}"]\n`;
-                }
-              }
-              node.childNodes.forEach(walk);
-              if (isBlock(t)) markdown += "\n";
-            }
-          };
-          if (doc.body) walk(doc.body);
+          // htmlToMarkdown
+          if (doc.body) {
+            markdown = await htmlToMarkdown(doc.body.innerHTML, baseUrl);
+          }
 
           cleanup();
           resolve({
             title,
             description,
             links: rawLinks,
-            markdown: markdown.replace(/\n\s*\n\s*\n/g, "\n\n").trim(),
+            markdown: markdown, // .replace(/\n\s*\n\s*\n/g, "\n\n").trim()
           });
         } catch (e) {
           cleanup();
           resolve({
             title: "Error",
             links: [],
-            markdown: "_Extraction Error_",
+            markdown: `_Extraction Error: ${e.message}_`,
           });
         }
       };
