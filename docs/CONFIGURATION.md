@@ -6,7 +6,7 @@ The configuration panel is shown in the left-hand application column. Advanced s
 
 ### Total Page Limit
 
-An optional cap on the number of ingested pages/resources. It is disabled by default; its stored starting value is `50`. When enabled, the crawler stops scheduling work after the configured count is reached. Successful HTML pages increment the count; API-like resources increment it only when **Include API Content** is enabled. The limit is checked before a queue batch and again for each item in that batch.
+An optional cap on the number of ingested pages/resources. It is disabled by default; its stored starting value is `50`. When enabled, the crawler reserves capacity before scheduling concurrently eligible content work. Reservations are committed only when the result is retained in output and are released for failed or non-counting work, so concurrent responses cannot overrun the configured limit. HTML pages count; API/binary resources count only when **Include API Content** is enabled. Discovery-only probes, excluded/blocked URLs, duplicates, and anchors do not consume page-limit slots.
 
 ### URL Filter
 
@@ -36,7 +36,7 @@ For path-only or extension-only patterns, any matching rule is sufficient. Filte
 
 ### Max Output Size
 
-Optional maximum output size in KB. It is disabled by default with a stored value of `5120` KB. The limit is applied to the assembled summary, directory, and page-content output. The current implementation uses JavaScript string lengths for its budget (`1024` characters per configured KB), rather than measuring encoded file bytes. When the next page-content block would exceed the limit, the generator appends a truncation marker and stops adding further page content.
+Optional maximum output size in KB. It is disabled by default with a stored value of `5120` KB. The limit applies to the complete assembled Markdown document: summary/frontmatter, directory structure, page headings and content, framing delimiters, separators, and the truncation marker. It is measured in UTF-8 bytes (`1024` bytes per configured KB), not JavaScript string code units. If a page cannot fit in full, WebIngest includes a bounded partial page only when its outer Markdown fence and truncation marker can also fit; otherwise it keeps prior complete pages and appends the marker. Long summary metadata values are bounded when a size limit is active.
 
 ### Limit Links per Page
 
@@ -52,7 +52,7 @@ Maximum link depth from the root page. The UI offers values from `1` to `5`; the
 
 ### Dynamic Wait
 
-The iframe hydration grace period, in seconds. The UI offers `0`, `2`, `5`, `8`, and `10` seconds; the default is `2`. Once the iframe document reaches `interactive` or `complete`, the crawler waits this additional period before taking the preferred snapshot. The separate hard timeout remains fixed at 12 seconds.
+The iframe hydration grace period, in seconds. The UI offers `0`, `2`, `5`, `8`, and `10` seconds; the default is `2`. Once the isolated iframe reports its first `interactive` or `complete` readiness phase over the private extraction message channel, the crawler waits this additional period before taking the preferred snapshot. The separate hard timeout remains fixed at 12 seconds. Some origin-sensitive site scripts may not hydrate fully in the opaque-origin sandbox; static link discovery and raw-source fallback remain available.
 
 ### Include API Content
 

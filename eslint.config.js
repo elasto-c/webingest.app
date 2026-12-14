@@ -7,6 +7,12 @@ import { defineConfig, globalIgnores } from 'eslint/config'
 export default defineConfig([
   globalIgnores(['dist']),
   {
+    files: ['default_proxy_server/**/*.js', 'scripts/**/*.js', 'tests/**/*.js', 'vite.config.js'],
+    languageOptions: {
+      globals: { ...globals.node, Bun: 'readonly', WebSocket: 'readonly' },
+    },
+  },
+  {
     files: ['**/*.{js,jsx}'],
     extends: [
       js.configs.recommended,

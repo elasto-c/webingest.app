@@ -166,3 +166,48 @@ test("static link extraction retains internal source links and skips non-navigat
     else globalThis.DOMParser = originalParser;
   }
 });
+
+
+test("proxy client decodes the actual wire charset while retaining upstream metadata", async () => {
+  const { fetchRawHtml } = await import("../src/features/crawler/proxyClient.js");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(new Uint8Array([0x63, 0x61, 0x66, 0xe9]), {
+    status: 404,
+    headers: {
+      "content-type": "text/plain; charset=windows-1252",
+      "x-webingest-upstream-status": "404",
+      "x-webingest-upstream-content-type": "text/plain; charset=windows-1252",
+      "x-webingest-final-url": "https://example.com/missing",
+      "x-webingest-response-bytes": "5",
+    },
+  });
+  try {
+    const result = await fetchRawHtml("https://example.com/missing", { useCustom: false }, true, undefined, () => {});
+    assert.equal(result.content, "café");
+    assert.equal(result.status, 404);
+    assert.equal(result.contentType, "text/plain; charset=windows-1252");
+    assert.equal(result.finalUrl, "https://example.com/missing");
+    assert.equal(result.responseBytes, 5);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("proxy client remains compatible with custom proxies that omit optional metadata", async () => {
+  const { fetchRawHtml } = await import("../src/features/crawler/proxyClient.js");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("plain custom proxy body", {
+    status: 200,
+    headers: { "content-type": "text/plain; charset=utf-8" },
+  });
+  try {
+    const result = await fetchRawHtml("https://example.com/", { useCustom: true, url: "https://proxy.example/api" }, true, undefined, () => {});
+    assert.equal(result.content, "plain custom proxy body");
+    assert.equal(result.status, null);
+    assert.equal(result.finalUrl, null);
+    assert.equal(result.responseBytes, null);
+    assert.equal(result.metadataAvailable, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

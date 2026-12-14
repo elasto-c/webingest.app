@@ -4,6 +4,14 @@ import {
 import { OutputFragment } from "../../components/output/OutputFragment.jsx";
 
 export function OutputPanel({ crawler, config, onCopy, onDownload }) {
+  const outputBytes = crawler.outputParts.sizeBytes ?? new TextEncoder().encode(crawler.outputParts.full).byteLength;
+  const terminalLabel = {
+    complete: "Complete",
+    partial: "Completed with issues",
+    stopped: "Stopped — partial output retained",
+    error: "Crawler failed",
+  }[crawler.status];
+
   return (
     <div className="lg:col-span-8 flex flex-col h-full min-h-[600px]">
                 <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 flex-1 flex flex-col overflow-hidden shadow-2xl">
@@ -24,9 +32,14 @@ export function OutputPanel({ crawler, config, onCopy, onDownload }) {
                             {crawler.progress}%
                           </span>
                         )}
-                        {crawler.status === "complete" && (
+                        {terminalLabel && (
+                          <span className="text-xs font-mono text-gray-600 dark:text-gray-400">
+                            {terminalLabel}
+                          </span>
+                        )}
+                        {crawler.outputParts.full && (
                           <span className="text-xs font-mono text-gray-600 dark:text-gray-500 bg-gray-200 dark:bg-gray-800/50 px-2 py-1 rounded">
-                            {Math.round(crawler.outputParts.full.length / 1024)}KB
+                            {(outputBytes / 1024).toFixed(1)} KB
                           </span>
                         )}
                       </div>

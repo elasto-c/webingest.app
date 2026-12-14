@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createId } from "../../lib/createId.js";
 import { fetchRawHtml } from "./proxyClient.js";
 import { createIframeRenderer } from "./iframeRenderer.js";
@@ -11,298 +11,366 @@ import {
 } from "./urlUtils.js";
 import { isPathMatch } from "./urlFilters.js";
 import { classifyEndpoint } from "./endpointIntelligence.js";
+import {
+  createAbortableDelay,
+  createPageLimitLedger,
+  reserveCrawlBatch,
+  resolveCrawlTerminalStatus,
+} from "./crawlSession.js";
+
+const EMPTY_OUTPUT = { full: "", summary: "", directory: "", content: "" };
+const CONCURRENCY = 2;
+
+function isAbort(error) {
+  return error?.name === "AbortError" || error?.code === "CLIENT_ABORTED";
+}
+
+function isHtmlResponse(contentType, body) {
+  const mime = String(contentType || "").split(";", 1)[0].trim().toLowerCase();
+  return mime === "text/html" || mime === "application/xhtml+xml" ||
+    classifyEndpoint(contentType, body) === "HTML" || /<html[\s>]/i.test(body.slice(0, 4096));
+}
+
+function safePositiveInteger(value, fallback, minimum = 1, maximum = Number.MAX_SAFE_INTEGER) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(maximum, Math.max(minimum, Math.floor(number)));
+}
 
 export function useWebIngestCrawler() {
   const [status, setStatus] = useState("idle");
   const [progress, setProgress] = useState(0);
   const [logs, setLogs] = useState([]);
   const [errorMsg, setErrorMsg] = useState("");
-  const [outputParts, setOutputParts] = useState({
-    full: "",
-    summary: "",
-    directory: "",
-    content: "",
-  });
+  const [outputParts, setOutputParts] = useState(EMPTY_OUTPUT);
 
-  const abortControllerRef = useRef(null);
+  const runRef = useRef(null);
+  const mountedRef = useRef(true);
   const activeIframesRef = useRef(new Set());
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      runRef.current?.controller.abort();
+    };
+  }, []);
+
   const log = useCallback((msg, type = "info") => {
-    setLogs((prev) => [
-      ...prev.slice(-49),
+    if (!mountedRef.current) return;
+    setLogs((previous) => [
+      ...previous.slice(-49),
       { id: createId(), msg, type, time: new Date().toLocaleTimeString() },
     ]);
   }, []);
 
-  const clearLogs = () => setLogs([]);
-
-  const renderAndExtract = createIframeRenderer(activeIframesRef, log);
+  const clearLogs = useCallback(() => setLogs([]), []);
 
   const start = async (url, config) => {
-    const rootUrlRaw = normalizeUrl(url);
-    if (!rootUrlRaw) {
+    // A single run owns its controller, counters, queue, iframe work and output.
+    if (runRef.current && !runRef.current.finalized) return;
+
+    const rootUrl = normalizeUrl(url);
+    if (!rootUrl) {
       setErrorMsg("Invalid URL");
       return;
     }
-    const rootClean = getCleanUrl(rootUrlRaw);
+    const rootClean = getCleanUrl(rootUrl);
+    const run = {
+      id: createId(),
+      controller: new AbortController(),
+      finalized: false,
+      engineError: null,
+    };
+    runRef.current = run;
+    const signal = run.controller.signal;
+    const isCurrentRun = () => mountedRef.current && runRef.current === run;
+    const update = (setter, value) => {
+      if (isCurrentRun()) setter(value);
+    };
 
-    setStatus("crawling");
-    setLogs([]);
-    setOutputParts({ full: "", summary: "", directory: "", content: "" });
-    setErrorMsg("");
-    setProgress(0);
-    activeIframesRef.current.clear();
-    abortControllerRef.current = new AbortController();
+    const pageLimitEnabled = Boolean(config.pageLimit?.enabled);
+    const pageLimitValue = safePositiveInteger(config.pageLimit?.value, 1);
+    const ledger = createPageLimitLedger(pageLimitEnabled ? pageLimitValue : Infinity);
+    const maxDepth = safePositiveInteger(config.depth, 0, 0, 100);
+    const waitDuration = Math.min(30, Math.max(0, Number(config.waitDuration) || 0));
+    const linksLimit = config.linksPerPage?.enabled
+      ? safePositiveInteger(config.linksPerPage.value, 1)
+      : Infinity;
+
+    update(setStatus, "crawling");
+    update(setLogs, []);
+    update(setOutputParts, EMPTY_OUTPUT);
+    update(setErrorMsg, "");
+    update(setProgress, 0);
 
     const treeGlobalSet = new Set([rootClean]);
     const visitedFetch = new Set();
-    const map = {};
+    const pageMap = {};
     const tree = { url: rootClean, children: [] };
     const queue = [{ url: rootClean, currentDepth: 0, parentNode: tree }];
+    const renderAndExtract = createIframeRenderer(activeIframesRef, log);
+    let pageFailureCount = 0;
 
-    // Strict Page Limit Counter
-    let ingestedCount = 0;
+    log(`Starting ingest run ${run.id.slice(0, 8)} for ${rootClean}`);
+    if (pageLimitEnabled && Number(config.pageLimit.value) !== pageLimitValue) {
+      log(`Invalid page limit was normalised to ${pageLimitValue}.`, "warning");
+    }
 
-    log(`Starting ingest for ${rootClean}`);
+    const hasFilter = Boolean(config.urlFilter?.pattern?.trim());
+    const isExcluded = (candidateUrl) => hasFilter && config.urlFilter.type === "exclude" &&
+      isPathMatch(candidateUrl, config.urlFilter.pattern, "exclude");
+    const isFilteredMatch = (candidateUrl) => !hasFilter || config.urlFilter.type !== "include" ||
+      isPathMatch(candidateUrl, config.urlFilter.pattern, "include");
 
     /**
-     * Add discovered links to the crawl queue.
-     *
-     * Anchor handling v2:
-     *   A link is an "in-page anchor" if and only if, after stripping
-     *   its hash, it points to the SAME resource as the parent page
-     *   that produced the link. Examples:
-     *
-     *     parent = https://site/?page_id=195
-     *       ?page_id=195#section       → ANCHOR (same resource)
-     *       ?page_id=195#               → ANCHOR (same resource, empty fragment)
-     *       ?page_id=118                → real link (different page)
-     *       /wp-content/x/Plots.pdf#    → real link (different resource — a PDF)
-     *       /wp-content/x/Plots.pdf#page=5 → real link (PDF + page anchor)
-     *
-     *   The previous implementation treated ANY URL containing "#" as
-     *   an anchor, which silently dropped legitimate resource URLs
-     *   that happen to carry fragments (PDFs with page anchors, gallery
-     *   deep links, etc.).
-     *
-     * Dedup rules:
-     *   - Real links are deduped by their CLEANED form (hash-stripped)
-     *     so `Plots.pdf` and `Plots.pdf#page=5` only queue one fetch.
-     *   - In-page anchors are deduped by their ORIGINAL form (with hash)
-     *     so each unique in-page fragment is recorded once in the
-     *     directory tree.
+     * Add discovered links to the crawl queue. Real resources are deduplicated
+     * without fragments; same-resource anchors retain their fragment identity.
      */
-    const addLinksToQueue = (links, currentDepth, parentNode, parentUrl) => {
+    const addLinksToQueue = (links, currentDepth, parentNode, effectiveParentUrl) => {
       let added = 0;
-      const parentClean = getCleanUrl(parentUrl);
-
+      const parentClean = getCleanUrl(effectiveParentUrl);
       for (const link of links) {
-        if (config.linksPerPage.enabled && added >= config.linksPerPage.value)
-          break;
-
-        // Strip hash for fetching / queueing / dedup. Keep the query.
+        if (added >= linksLimit) break;
         const cleanedLink = getCleanUrl(link);
-        if (!cleanedLink || !isInScope(rootClean, cleanedLink))
+        if (!cleanedLink || !isInScope(rootClean, cleanedLink)) continue;
+        if (cleanedLink === parentClean) {
+          const original = normalizeUrl(link);
+          if (!original || treeGlobalSet.has(original)) continue;
+          treeGlobalSet.add(original);
+          parentNode.children.push({ url: original, children: [] });
+          pageMap[original] = { type: "anchor", url: original, title: "Jump Link", markdown: "" };
+          added += 1;
           continue;
-
-        // An "anchor" is an in-page jump link: same resource as the
-        // parent page, just with a #fragment.
-        const isAnchor = cleanedLink === parentClean;
-
-        if (isAnchor) {
-          // Dedup anchors by their ORIGINAL form (with hash) so each
-          // unique in-page fragment gets its own directory entry.
-          const originalNorm = normalizeUrl(link);
-          if (!originalNorm || treeGlobalSet.has(originalNorm)) continue;
-          treeGlobalSet.add(originalNorm);
-          parentNode.children.push({ url: originalNorm, children: [] });
-          map[originalNorm] = {
-            type: "anchor",
-            url: originalNorm,
-            title: "Jump Link",
-            markdown: "",
-          };
-          added++;
-        } else {
-          // Real link. Dedup by cleaned form so we don't queue the same
-          // resource twice (e.g. `Plots.pdf` and `Plots.pdf#page=5`).
-          if (treeGlobalSet.has(cleanedLink)) continue;
-          treeGlobalSet.add(cleanedLink);
-          const child = { url: cleanedLink, children: [] };
-          parentNode.children.push(child);
-          added++;
-          queue.push({
-            url: cleanedLink,
-            currentDepth: currentDepth + 1,
-            parentNode: child,
-          });
         }
+        if (treeGlobalSet.has(cleanedLink)) continue;
+        treeGlobalSet.add(cleanedLink);
+        const child = { url: cleanedLink, children: [] };
+        parentNode.children.push(child);
+        queue.push({ url: cleanedLink, currentDepth: currentDepth + 1, parentNode: child });
+        added += 1;
       }
     };
 
-    try {
-      while (queue.length > 0) {
-        if (abortControllerRef.current.signal.aborted) break;
+    const processCandidate = async ({ url: currentUrl, currentDepth, parentNode }, reservation) => {
+      let countedAsIngested = false;
+      let failureRecorded = false;
+      const recordPageFailure = () => {
+        if (failureRecorded) return;
+        failureRecorded = true;
+        pageFailureCount += 1;
+      };
+      try {
+        if (signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+        if (visitedFetch.has(currentUrl)) return;
+        visitedFetch.add(currentUrl);
 
-        // TERMINATION CHECK: Strict Page Limit
-        if (
-          config.pageLimit.enabled &&
-          ingestedCount >= config.pageLimit.value
-        ) {
-          log(`Page limit (${config.pageLimit.value}) reached.`, "warning");
+        if (isExcluded(currentUrl)) {
+          log(`Blocked by exclude filter: ${currentUrl.slice(0, 48)}`, "warning");
+          pageMap[currentUrl] = { type: "blocked", url: currentUrl };
+          return;
+        }
+
+        const filteredMatch = isFilteredMatch(currentUrl);
+        log(`${filteredMatch ? "Ingesting" : "Probing"}: ${currentUrl.slice(0, 64)}`);
+        const response = await fetchRawHtml(
+          currentUrl,
+          config.proxy,
+          config.strictTLS,
+          signal,
+          log,
+        );
+        if (signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+        if (!response) {
+          pageMap[currentUrl] = { type: "error", url: currentUrl, message: "The proxy could not retrieve this resource." };
+          recordPageFailure();
+          return;
+        }
+
+        const effectiveUrl = response.finalUrl || currentUrl;
+        const htmlResponse = isHtmlResponse(response.contentType, response.content);
+        if (response.status !== null && response.status >= 400) {
+          recordPageFailure();
+          log(`Upstream returned HTTP ${response.status}: ${currentUrl.slice(0, 48)}`, "warning");
+        }
+
+        if (filteredMatch) {
+          if (htmlResponse) {
+            const parsed = await renderAndExtract(
+              response.content,
+              effectiveUrl,
+              waitDuration,
+              signal,
+              run.id,
+            );
+            if (signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+            if (parsed.extractionFailed) recordPageFailure();
+            pageMap[currentUrl] = {
+              type: "page",
+              ...parsed,
+              url: currentUrl,
+              finalUrl: effectiveUrl,
+              httpStatus: response.status,
+              contentType: response.contentType,
+              responseBytes: response.responseBytes,
+            };
+            countedAsIngested = true;
+            if (currentDepth < maxDepth) {
+              addLinksToQueue(parsed.links, currentDepth, parentNode, effectiveUrl);
+            }
+          } else {
+            let markdown = "";
+            if (isBinaryType(response.contentType)) {
+              markdown = "[contains_non_text_content]";
+            } else {
+              markdown = response.size > 8192
+                ? `${response.content.slice(0, 8192)}... [Truncated]`
+                : response.content;
+            }
+            pageMap[currentUrl] = {
+              type: "api",
+              url: currentUrl,
+              finalUrl: effectiveUrl,
+              httpStatus: response.status,
+              contentType: response.contentType,
+              responseBytes: response.responseBytes,
+              title: "Resource",
+              description: response.contentType || "API Response",
+              markdown,
+            };
+            // The established contract counts API/binary items only when their
+            // content is enabled and retained in the combined output.
+            countedAsIngested = Boolean(config.includeApiContent);
+          }
+        } else if (htmlResponse) {
+          const parsed = await renderAndExtract(
+            response.content,
+            effectiveUrl,
+            waitDuration,
+            signal,
+            run.id,
+          );
+          if (signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+          if (parsed.extractionFailed) recordPageFailure();
+          pageMap[currentUrl] = {
+            type: "discovery",
+            url: currentUrl,
+            finalUrl: effectiveUrl,
+            httpStatus: response.status,
+            contentType: response.contentType,
+            responseBytes: response.responseBytes,
+          };
+          if (currentDepth < maxDepth) {
+            addLinksToQueue(parsed.links, currentDepth, parentNode, effectiveUrl);
+          }
+        }
+      } catch (error) {
+        if (isAbort(error) || signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+        recordPageFailure();
+        pageMap[currentUrl] = {
+          type: "error",
+          url: currentUrl,
+          message: String(error?.message || "Page processing failed").slice(0, 300),
+        };
+        log(`Page processing failed: ${currentUrl.slice(0, 48)} (${error.message})`, "error");
+      } finally {
+        if (reservation) ledger.settle(reservation, countedAsIngested);
+      }
+    };
+
+    const updateProgress = () => {
+      let percentage;
+      if (pageLimitEnabled) {
+        percentage = Math.round((ledger.committed / pageLimitValue) * 100);
+      } else {
+        const total = visitedFetch.size + queue.length;
+        percentage = total === 0 ? 100 : Math.round((visitedFetch.size / total) * 100);
+      }
+      update(setProgress, Math.min(99, Math.max(0, percentage)));
+    };
+
+    try {
+      while (queue.length > 0 && !signal.aborted) {
+        // Discovery-only probes do not consume page-limit slots and remain
+        // eligible after the content budget is full. Included content work
+        // must reserve a slot before it is launched.
+        const batch = reserveCrawlBatch(queue, {
+          ledger,
+          concurrency: CONCURRENCY,
+          isVisited: (candidateUrl) => visitedFetch.has(candidateUrl),
+          isExcluded: (candidateUrl) => isExcluded(candidateUrl),
+          isFilteredMatch: (candidateUrl) => isFilteredMatch(candidateUrl),
+        });
+
+        if (batch.length === 0) {
+          if (queue.length > 0 && pageLimitEnabled && ledger.remaining === 0) {
+            log(`Page limit (${pageLimitValue}) reached; no further included content slots remain.`, "warning");
+          }
           break;
         }
 
-        const batch = queue.splice(0, 2);
-
-        await Promise.all(
-          batch.map(async ({ url: currUrl, currentDepth, parentNode }) => {
-            // Re-check limit inside batch to prevent over-fetching
-            if (
-              config.pageLimit.enabled &&
-              ingestedCount >= config.pageLimit.value
-            )
-              return;
-
-            if (visitedFetch.has(currUrl)) return;
-            visitedFetch.add(currUrl);
-
-            // 1. Check Exclusion (Strict Block)
-            const hasFilter =
-              config.urlFilter.pattern &&
-              config.urlFilter.pattern.trim().length > 0;
-            if (hasFilter && config.urlFilter.type === "exclude") {
-              if (
-                isPathMatch(currUrl, config.urlFilter.pattern, "exclude")
-              ) {
-                log(
-                  `Blocked by exclude filter: ${currUrl.slice(0, 30)}`,
-                  "warning",
-                );
-                map[currUrl] = { type: "blocked", url: currUrl };
-                return;
-              }
-            }
-
-            // 2. Determine match type
-            // In include mode, if it doesn't match filter, we process for discovery only
-            const isFilteredMatch =
-              !hasFilter ||
-              config.urlFilter.type !== "include" ||
-              isPathMatch(currUrl, config.urlFilter.pattern, "include");
-
-            const label = isFilteredMatch ? "Ingesting" : "Probing";
-            log(`${label}: ${currUrl.slice(0, 40)}`);
-
-            const result = await fetchRawHtml(
-              currUrl,
-              config.proxy,
-              config.strictTLS,
-              abortControllerRef.current.signal,
-              log,
-            );
-            if (!result) {
-              map[currUrl] = { type: "error", url: currUrl };
-              return;
-            }
-
-            const classification = classifyEndpoint(
-              result.contentType,
-              result.content,
-            );
-            const isHtml =
-              classification === "HTML" || result.content.includes("<html");
-
-            // 3. Logic Branch
-            if (isFilteredMatch) {
-              // --- CASE A: Content Match ---
-              if (isHtml) {
-                const parsed = await renderAndExtract(
-                  result.content,
-                  currUrl,
-                  config.waitDuration,
-                );
-                map[currUrl] = { type: "page", ...parsed, url: currUrl };
-                ingestedCount++; // COUNT INCREMENT
-
-                if (currentDepth < config.depth) {
-                  addLinksToQueue(parsed.links, currentDepth, parentNode, currUrl);
-                }
-              } else {
-                // API / Binary
-                let contentMd = "";
-                if (isBinaryType(result.contentType)) {
-                  contentMd = "[contains_non_text_content]";
-                } else {
-                  contentMd =
-                    result.size > 8192
-                      ? result.content.substring(0, 8192) + "... [Truncated]"
-                      : result.content;
-                }
-                map[currUrl] = {
-                  type: "api",
-                  url: currUrl,
-                  title: "Resource",
-                  description: result.contentType || "API Response",
-                  markdown: contentMd,
-                };
-                if (config.includeApiContent) ingestedCount++; // COUNT INCREMENT (only if enabled)
-              }
-            } else if (isHtml) {
-              // --- CASE B: Discovery Mode (Transitive) ---
-              // Fetch to finding links, but DO NOT count towards limit, DO NOT save content
-              const parsed = await renderAndExtract(
-                result.content,
-                currUrl,
-                config.waitDuration,
-              );
-              map[currUrl] = { type: "discovery", url: currUrl };
-
-              if (currentDepth < config.depth) {
-                addLinksToQueue(parsed.links, currentDepth, parentNode, currUrl);
-              }
-            }
-          }),
+        const outcomes = await Promise.allSettled(
+          batch.map(({ candidate, reservation }) => processCandidate(candidate, reservation)),
         );
-
-        // PROGRESS CALCULATION
-        if (config.pageLimit.enabled) {
-          // Progress based on limit
-          const pct = Math.round(
-            (ingestedCount / config.pageLimit.value) * 100,
-          );
-          setProgress(Math.min(pct, 100));
-        } else {
-          // Progress based on queue (Infinite/Standard mode)
-          const total = visitedFetch.size + queue.length;
-          setProgress(Math.round((visitedFetch.size / total) * 100));
+        const rejected = outcomes.find((outcome) => outcome.status === "rejected");
+        if (rejected) {
+          if (isAbort(rejected.reason) || signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+          // Stop sibling work, but retain the initiating engine error so the
+          // terminal state is Failed rather than misreported as user Stopped.
+          run.engineError = rejected.reason;
+          run.controller.abort(rejected.reason);
+          throw rejected.reason;
         }
 
-        await new Promise((r) => setTimeout(r, 100));
+        updateProgress();
+        if (queue.length > 0) await createAbortableDelay(100, signal);
       }
 
-      log("Crawl complete", "success");
-      setStatus("complete");
-      setOutputParts(generateCrawlOutput(tree, map, rootClean, config));
-    } catch (err) {
-      if (err.name === "AbortError") {
-        log("Aborted by user", "warning");
-        setOutputParts(generateCrawlOutput(tree, map, rootClean, config));
-        setStatus("idle");
+      if (signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+      const finalOutput = generateCrawlOutput(tree, pageMap, rootClean, config);
+      update(setOutputParts, finalOutput);
+      const terminalStatus = resolveCrawlTerminalStatus({ pageFailureCount });
+      if (terminalStatus === "partial") {
+        log(`Crawl finished with ${pageFailureCount} page-level issue(s).`, "warning");
       } else {
-        log(`Error: ${err.message}`, "error");
-        setErrorMsg(`Engine Error: ${err.message}`);
-        setStatus("error");
+        log("Crawl complete", "success");
+      }
+      update(setStatus, terminalStatus);
+      update(setProgress, 100);
+    } catch (error) {
+      const engineError = run.engineError;
+      const terminalStatus = resolveCrawlTerminalStatus({
+        engineError,
+        aborted: isAbort(error) || signal.aborted,
+        pageFailureCount,
+      });
+      if (terminalStatus === "stopped") {
+        log("Crawl stopped by user. Partial output has been retained.", "warning");
+        update(setOutputParts, generateCrawlOutput(tree, pageMap, rootClean, config));
+        update(setStatus, "stopped");
+      } else {
+        const failure = engineError || error;
+        log(`Crawler engine failed: ${failure?.message || "Unknown error"}`, "error");
+        update(setErrorMsg, `Engine Error: ${failure?.message || "Unknown error"}`);
+        update(setOutputParts, generateCrawlOutput(tree, pageMap, rootClean, config));
+        update(setStatus, "error");
       }
     } finally {
-      activeIframesRef.current.forEach((f) => {
-        if (document.body.contains(f)) document.body.removeChild(f);
+      run.finalized = true;
+      activeIframesRef.current.forEach((iframe) => {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
       });
       activeIframesRef.current.clear();
+      if (runRef.current === run) runRef.current = null;
     }
   };
 
-  const stop = () => abortControllerRef.current?.abort();
+  const stop = useCallback(() => {
+    const run = runRef.current;
+    if (run && !run.finalized && !run.controller.signal.aborted) {
+      run.controller.abort(new DOMException("Stopped by user", "AbortError"));
+    }
+  }, []);
 
   return {
     status,

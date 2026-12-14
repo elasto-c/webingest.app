@@ -1,101 +1,43 @@
 import { serve } from "bun";
+import { createProxyHandler, readProxyEnvironment } from "./proxyCore.js";
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Cache-Control",
-};
+const config = readProxyEnvironment();
+const handler = createProxyHandler(config);
+const idleTimeout = Math.min(255, Math.ceil(config.timeoutMs / 1000) + 5);
 
-const server = serve({
-  port: 3000,
-  async fetch(req) {
-    // 1. Handle CORS Preflight
-    if (req.method === "OPTIONS") {
-      return new Response(null, { headers: CORS_HEADERS });
-    }
-
-    const url = new URL(req.url);
-
-    // 2. Proxy Endpoint
-    if (url.pathname === "/api/proxy") {
-      const targetUrl = url.searchParams.get("url");
-
-      const strictTLS = url.searchParams.get("strictTLS") === "true";
-
-      if (!targetUrl) {
-        return new Response("Missing 'url' query parameter", {
-          status: 400,
-          headers: CORS_HEADERS,
-        });
-      }
-
-      try {
-        console.log(`[Proxy] Fetching: ${targetUrl}`);
-
-        // Fetch raw content
-        const response = await fetch(targetUrl, {
-          headers: {
-            // Imitate a standard browser to avoid basic bot blocking
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            Accept:
-              "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.5",
-          },
-          tls: {
-              rejectUnauthorized: strictTLS, // Dynamically set based on strictTLS query param
-            },
-          redirect: "follow",
-        });
-
-        // Get the raw text
-        let bodyText = await response.text();
-        const contentType = response.headers.get("content-type") || "text/html";
-
-        // --- MITIGATION 1: BASE TAG INJECTION ---
-        // We inject <base href="..."> so the browser (in the iframe) knows where
-        // to find relative assets (images, scripts, CSS)
-        const baseTag = `<base href="${targetUrl}">`;
-
-        // Try to inject after <head>. If missing, inject after <html>. If missing, prepend.
-        if (bodyText.includes("<head")) {
-          bodyText = bodyText.replace(
-            /<head[^>]*>/i,
-            (match) => `${match}${baseTag}`,
-          );
-        } else if (bodyText.includes("<html")) {
-          bodyText = bodyText.replace(
-            /<html[^>]*>/i,
-            (match) => `${match}<head>${baseTag}</head>`,
-          );
-        } else {
-          bodyText = `${baseTag}${bodyText}`;
-        }
-
-        // --- MITIGATION 3: HEADER STRIPPING ---
-        // By creating a new Response with only our CORS headers, we drop upstream
-        // restrictions like 'Content-Security-Policy' or 'X-Frame-Options'
-        return new Response(bodyText, {
-          status: response.status,
-          headers: {
-            ...CORS_HEADERS,
-            "Content-Type": contentType,
-          },
-        });
-      } catch (error) {
-        console.error(`[Proxy] Error: ${error.message}`);
-        return new Response(JSON.stringify({ error: error.message }), {
-          status: 500,
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-        });
-      }
-    }
-
-    return new Response("WebIngest Injector Proxy Running.", {
-      status: 404,
-      headers: CORS_HEADERS,
-    });
-  },
+// The frontend keeps its established http://localhost:3000 endpoint. Bind both
+// loopback families so systems that resolve localhost to ::1 first do not fail
+// when the IPv4 listener is healthy. Neither listener is exposed on a LAN or
+// public interface.
+const ipv4Server = serve({
+  hostname: "127.0.0.1",
+  port: config.port,
+  idleTimeout,
+  fetch: handler,
 });
+const servers = [ipv4Server];
 
-console.log(`Injector Proxy server running at http://localhost:${server.port}`);
+try {
+  const ipv6Server = serve({
+    hostname: "::1",
+    port: ipv4Server.port,
+    idleTimeout,
+    fetch: handler,
+  });
+  servers.push(ipv6Server);
+} catch (error) {
+  const code = error?.code || error?.name || "unknown";
+  if (["EAFNOSUPPORT", "EADDRNOTAVAIL", "ENOTSUP", "ERR_SOCKET_BAD_ADDRESS"].includes(code) ||
+      /address family not supported|cannot assign requested address/i.test(String(error?.message || ""))) {
+    console.warn(`IPv6 loopback listener unavailable (${code}); localhost IPv6 connections may not work on this host.`);
+  } else {
+    for (const server of servers) server.stop(true);
+    throw error;
+  }
+}
+
+console.log(`WebIngest local proxy listening on http://127.0.0.1:${ipv4Server.port}`);
+if (servers.length > 1) console.log(`WebIngest local proxy also listening on http://[::1]:${ipv4Server.port}`);
+console.log(`Allowed browser origins: ${config.allowedOrigins.join(", ")}`);
+console.log(`Private-network targets: ${config.allowPrivateTargets ? "explicitly enabled" : "disabled"}`);
+console.log(`Response limit: ${Math.round(config.maxResponseBytes / 1024 / 1024)} MiB; timeout: ${config.timeoutMs} ms`);

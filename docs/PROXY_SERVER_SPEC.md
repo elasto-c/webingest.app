@@ -1,198 +1,215 @@
-# **Technical Specification: WebIngest Compatible Proxy**
+---
+title: WebIngest Compatible Proxy Server Specification
+author: WebIngest
+lang: en
+---
 
-## **1\. Overview**
+# WebIngest Compatible Proxy Server Specification
 
-**Document Status:** Stable
+**Document purpose:** Define the browser-to-proxy request/response contract and the security and content-fidelity requirements expected of a proxy compatible with WebIngest.
 
-**Version:** v1.0.0
+**Current application version:** 3.4.3  
+**Default endpoint:** `http://localhost:3000/api/proxy`
 
-**Last Updated:** 2024-05-22
+## 1. Architecture and responsibilities
 
-### **1.1 Purpose**
+WebIngest runs the crawl queue and content processing in the user's browser. The proxy performs upstream HTTP retrieval because browser CORS normally prevents the application from reading arbitrary third-party response bodies. The browser then processes the returned bytes/text, renders HTML in an opaque-origin sandbox, extracts content, and converts it to Markdown.
 
-This document defines the interface, behavioral logic, and security requirements for implementing a custom proxy server compatible with the WebIngest client. The proxy functions as a middleware layer responsible for fetching external web resources, sanitizing restrictive headers, and normalizing HTML content to ensure successful execution within the WebIngest client-side sandbox.
+A compatible proxy must not execute upstream scripts or return a privileged application callback. It is a transport boundary. The browser renderer is independently sandboxed and communicates with the parent through a narrow message channel.
 
-### **1.2 Architecture Context**
+This specification distinguishes:
 
-In the WebIngest "Client-Side Iframe Rehydration" architecture, the proxy serves as the raw transport mechanism. Its specific role is to:
+- **Client contract:** behaviour required for a proxy to interoperate with the WebIngest browser client.
+- **Security expectations:** requirements a proxy operator must satisfy for the proxy's deployment model.
+- **Bundled local-server behaviour:** details specific to `default_proxy_server/server.js` and `proxyCore.js`; a third-party proxy may use another implementation if it meets the contract and appropriate security expectations.
 
-1. **Bridge:** Bypass Browser CORS restrictions by fetching content server-side.
-2. **Sanitize:** Strip upstream security headers (CSP, X-Frame-Options) that prohibit iframe embedding.
-3. **Normalize:** Inject \<base\> tags to ensure relative assets resolve correctly when rendered in a srcdoc context.
+## 2. HTTP endpoint and request
 
-## **2\. API Interface Contract**
+### 2.1 Method and path
 
-### **2.1 Endpoint Definition**
+The bundled default endpoint is `/api/proxy`. The browser sends `GET` requests. `OPTIONS` is used for browser CORS preflight. A compatible endpoint may use another path if that path is configured in the WebIngest Custom Proxy Server setting.
 
-- **Method:** GET
-- **Path:** Configurable (Default: /api/proxy)
+### 2.2 Query parameters
 
-### **2.2 Request Parameters**
+| Parameter | Required | Meaning |
+|---|---|---|
+| `url` | Yes | URL-encoded upstream target. The target must be an absolute HTTP or HTTPS URL. |
+| `strictTLS` | No for legacy clients; sent by current client | `true` means validate the upstream TLS certificate. `false` is an explicit request to disable certificate verification. Omitted means strict verification. |
 
-| Parameter | Type   | Required | Description                                            | Example                   |
-| :-------- | :----- | :------- | :----------------------------------------------------- | :------------------------ |
-| url       | string | **Yes**  | The target URL to fetch. Must be a valid, encoded URI. | https%3A%2F%2Fexample.com |
+The client removes URL fragments from the fetch target and preserves the query string. A proxy must reject malformed or unsupported target URLs and must not interpret the supplied URL as a local filesystem path or other protocol.
 
-### **2.3 Response Headers (CORS)**
+### 2.3 Methods
 
-The proxy **MUST** include the following headers in its response to the WebIngest client to allow the client to read the data:
+The bundled server supports `GET` and `OPTIONS`. It returns `405 Method Not Allowed` for other methods and advertises `Allow: GET, OPTIONS`.
 
-Access-Control-Allow-Origin: \*
-Access-Control-Allow-Methods: GET, OPTIONS
-Access-Control-Allow-Headers: Content-Type
+## 3. Successful upstream response contract
 
-### **2.4 Response Body**
+A successful proxy operation means an upstream HTTP response was received. It does **not** mean the upstream status must be 2xx. An upstream 403, 404, 429, or 5xx response is still a valid upstream response and its body must remain available to the client.
 
-- **Status Code:** 200 OK (on success)
-- **Content-Type:** Matches the upstream target (e.g., text/html, application/json).
-- **Body:** The fetched content string, modified according to Section 3\.
+The proxy response must:
 
-## **3\. Transformation & Logic Requirements**
+- Preserve the upstream HTTP status code.
+- Return the upstream response body without substituting a generic success page.
+- Preserve the upstream media type and character encoding semantics.
+- Report the final effective URL after redirects.
+- Avoid modifying non-HTML response bodies.
+- Apply the HTML base transformation described in Section 4 only to HTML/XHTML.
 
-### **3.1 Network Layer (The Fetch)**
+### 3.1 Required metadata headers for the enhanced contract
 
-- **Redirects:** MUST follow HTTP redirects (up to 5 hops recommended).
-- **Timeout:** Recommended 15 seconds.
-- **User-Agent:** Should utilize a standard browser User-Agent string to minimize bot detection by target servers.
+The current bundled server exposes:
 
-### **3.2 HTML Normalization (Critical)**
+| Header | Meaning |
+|---|---|
+| `X-WebIngest-Upstream-Status` | Original upstream HTTP status (integer 100–599). |
+| `X-WebIngest-Upstream-Content-Type` | Original upstream Content-Type header, including charset when supplied. |
+| `X-WebIngest-Final-URL` | Final effective URL after the redirect chain. |
+| `X-WebIngest-Response-Bytes` | Number of bytes in the body returned by the proxy. |
 
-To ensure relative links (e.g., \<img src="/logo.png"\>) function within the client's about:srcdoc iframe context, the proxy **MUST** inject a \<base\> tag.
+The actual response `Content-Type` describes the bytes on the wire. When the proxy transforms an HTML document by decoding and reinserting a base tag, it must send the transformed document as UTF-8 and set the wire Content-Type charset accordingly. `X-WebIngest-Upstream-Content-Type` retains the original upstream Content-Type for classification and diagnostics.
 
-- **Logic:**
-    1. Determine the **Final Effective URL** (the URL after all redirects have resolved).
-    2. Construct the tag: \<base href="{Final Effective URL}"\>.
-    3. Inject this tag immediately after the opening \<head\> tag in the HTML response.
-    4. _Fallback:_ If no \<head\> exists, prepend it to the response body.
+A compatible custom proxy that predates the enhanced metadata contract may return a raw body without these metadata headers. The frontend remains backward compatible: missing status/final URL/content-type metadata is treated as unknown where it cannot be inferred from the actual response. Do not fabricate a final URL or upstream status.
 
-### **3.3 Security Sanitization (The Firewall)**
+### 3.2 Proxy-generated errors
 
-The proxy acts as a "Man-in-the-Middle" to strip headers from the **Target Response** that would block rendering.
+A proxy-generated failure is not an upstream HTTP response. The bundled implementation returns a structured JSON body:
 
-| Header Name             | Action    | Reason                                                                          |
-| :---------------------- | :-------- | :------------------------------------------------------------------------------ |
-| Content-Security-Policy | **Strip** | Prevents the target from blocking inline scripts/styles needed for rehydration. |
-| X-Frame-Options         | **Strip** | Allows the content to be rendered within the WebIngest iframe.                  |
-| Frame-Options           | **Strip** | Legacy support for X-Frame-Options.                                             |
-
-## **4\. Error Handling Standards**
-
-The proxy should return structured JSON errors when possible, or standard HTTP codes.
-
-| Scenario           | HTTP Status         | Response Body (JSON)                        |
-| :----------------- | :------------------ | :------------------------------------------ |
-| Missing url param  | 400 Bad Request     | {"error": "Missing url parameter"}          |
-| Target DNS Failure | 502 Bad Gateway     | {"error": "Could not resolve host"}         |
-| Target Timeout     | 504 Gateway Timeout | {"error": "Target unavailable"}             |
-| SSRF/Blocked IP    | 403 Forbidden       | {"error": "Access to local network denied"} |
-
-## **5\. Security Constraints (SSRF Protection)**
-
-Since the proxy fetches URLs provided by the user, it is vulnerable to Server-Side Request Forgery (SSRF). Implementers **MUST** validate the url parameter before fetching.
-
-**Blocking Rules:**
-
-1. **Localhost:** Block 127.0.0.1, localhost, ::1.
-2. **Private Networks:** Block RFC 1918 ranges (192.168.x.x, 10.x.x.x, 172.16.x.x \- 172.31.x.x).
-3. **Metadata Services:** Block Cloud metadata IPs (e.g., AWS 169.254.169.254).
-
-## **6\. Implementation Reference (Bun)**
-
-```JavaScript
-import { serve } from "bun";
-
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Cache-Control",
-};
-
-const server = serve({
-  port: 3000,
-  async fetch(req) {
-    // 1. Handle CORS Preflight
-    if (req.method === "OPTIONS") {
-      return new Response(null, { headers: CORS_HEADERS });
-    }
-
-    const url = new URL(req.url);
-
-    // 2. Proxy Endpoint
-    if (url.pathname === "/api/proxy") {
-      const targetUrl = url.searchParams.get("url");
-
-      if (!targetUrl) {
-        return new Response("Missing 'url' query parameter", {
-          status: 400,
-          headers: CORS_HEADERS,
-        });
-      }
-
-      try {
-        console.log(`[Proxy] Fetching: ${targetUrl}`);
-
-        // Fetch raw content
-        const response = await fetch(targetUrl, {
-          headers: {
-            // Imitate a standard browser to avoid basic bot blocking
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            Accept:
-              "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.5",
-          },
-          redirect: "follow",
-        });
-
-        // Get the raw text
-        let bodyText = await response.text();
-        const contentType = response.headers.get("content-type") || "text/html";
-
-        // --- MITIGATION 1: BASE TAG INJECTION ---
-        // We inject <base href="..."> so the browser (in the iframe) knows where
-        // to find relative assets (images, scripts, CSS)
-        const baseTag = `<base href="${targetUrl}">`;
-
-        // Try to inject after <head>. If missing, inject after <html>. If missing, prepend.
-        if (bodyText.includes("<head")) {
-          bodyText = bodyText.replace(
-            /<head[^>]*>/i,
-            (match) => `${match}${baseTag}`,
-          );
-        } else if (bodyText.includes("<html")) {
-          bodyText = bodyText.replace(
-            /<html[^>]*>/i,
-            (match) => `${match}<head>${baseTag}</head>`,
-          );
-        } else {
-          bodyText = `${baseTag}${bodyText}`;
-        }
-
-        // --- MITIGATION 3: HEADER STRIPPING ---
-        // By creating a new Response with only our CORS headers, we drop upstream
-        // restrictions like 'Content-Security-Policy' or 'X-Frame-Options'
-        return new Response(bodyText, {
-          status: response.status,
-          headers: {
-            ...CORS_HEADERS,
-            "Content-Type": contentType,
-          },
-        });
-      } catch (error) {
-        console.error(`[Proxy] Error: ${error.message}`);
-        return new Response(JSON.stringify({ error: error.message }), {
-          status: 500,
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-        });
-      }
-    }
-
-    return new Response("WebIngest Injector Proxy Running.", {
-      status: 404,
-      headers: CORS_HEADERS,
-    });
-  },
-});
-
-console.log(`Injector Proxy server running at http://localhost:${server.port}`);
+```json
+{
+  "error": {
+    "code": "DESTINATION_BLOCKED",
+    "message": "The target resolves to a disallowed destination (private_destination)."
+  }
+}
 ```
+
+The current error headers are:
+
+- `X-WebIngest-Proxy-Error`: stable error category.
+- `X-WebIngest-Proxy-Error-Message`: safe, user-facing explanation.
+
+Categories include `INVALID_TARGET`, `DISALLOWED_SCHEME`, `DESTINATION_BLOCKED`, `DNS_RESOLUTION_FAILED`, `REDIRECT_REJECTED`, `REDIRECT_LIMIT_EXCEEDED`, `UPSTREAM_TIMEOUT`, `RESPONSE_TOO_LARGE`, `TLS_VERIFICATION_FAILED`, `UNSUPPORTED_CONTENT_ENCODING`, `UPSTREAM_ABORTED`, `UPSTREAM_CONNECTION_FAILED`, `CLIENT_ABORTED`, and `INTERNAL_PROXY_ERROR`.
+
+A compatible implementation may use its own internal error taxonomy, but it should distinguish target-policy failures, redirects, DNS/connectivity, TLS, timeout, response-size, and internal failures. Do not present a proxy-generated error as an upstream response with a fabricated status/body.
+
+## 4. Content handling and HTML base URL
+
+### 4.1 HTML-only transformation
+
+A `<base>` element is necessary for relative links and resources in fetched HTML rendered through `srcdoc`. It must be inserted only when the upstream media type is:
+
+- `text/html`
+- `application/xhtml+xml`
+
+Do not inject HTML into JSON, XML, CSV, plain text, binary data, or other non-HTML response types. Their response bytes must be preserved.
+
+### 4.2 Effective URL
+
+The base URL must use the **final effective URL** after the complete redirect chain, not the original requested URL. This applies to relative links and relative media references in the document.
+
+The bundled server removes any existing `<base>` element and inserts one escaped `<base href="…">` into the document head. If no `<head>` exists but `<html>` does, it creates a head; for fragment-like HTML it wraps the content in a minimal HTML document. The URL attribute must be escaped as an HTML attribute.
+
+If HTML is decoded and re-encoded to apply this transformation, the proxy must update the wire Content-Type charset to UTF-8 while retaining the original upstream Content-Type in the metadata header.
+
+### 4.3 Upstream error HTML
+
+A 403/404/429/5xx HTML response body may contain useful explanatory or partial content. Preserve the body and status, apply HTML-only base injection, and let WebIngest classify the page as a partial/issue result. Do not discard a valid body merely because `response.ok` would be false.
+
+## 5. CORS and browser origin policy
+
+The proxy must allow the exact origin serving the WebIngest frontend and expose the metadata headers required by the client. It must handle preflight `OPTIONS` requests and vary responses by `Origin` when CORS decisions depend on it.
+
+The bundled server uses an explicit exact-origin allowlist. Its default origins are:
+
+- `https://webingest.netlify.app`
+- `http://localhost:5173`
+- `http://127.0.0.1:5173`
+- `http://localhost:4173`
+- `http://127.0.0.1:4173`
+
+It does not send wildcard `Access-Control-Allow-Origin`. It rejects disallowed origins and does not treat opaque `null` origins as trusted. It exposes the `X-WebIngest-*` upstream/error metadata headers and responds to Private Network Access preflights from an allowed origin with `Access-Control-Allow-Private-Network: true` when requested.
+
+A compatible proxy exposed to shared/public users must not rely on permissive wildcard CORS as its security boundary. CORS is a browser read policy, not authentication; non-browser clients can call the endpoint directly.
+
+## 6. Target validation and network destination policy
+
+A proxy that fetches arbitrary user-provided targets can become an SSRF and network pivot. It must:
+
+- Accept only HTTP and HTTPS.
+- Reject embedded URL credentials.
+- Validate hostnames and IP literals before connecting.
+- Account for IPv4, IPv6, IPv4-mapped IPv6, the standard NAT64 translation prefix and its embedded IPv4 address, loopback, private, link-local, unspecified, multicast, reserved, and metadata-service destinations.
+- Prevent DNS rebinding by ensuring the address used by the outbound connection is one of the validated DNS answers.
+- Apply the same policy to every redirect destination.
+
+The bundled local service blocks loopback/private/ULA and other restricted destination ranges by default. It resolves all DNS answers, fails closed if any answer is disallowed, and pins the selected validated address in the actual outbound request. IPv4-mapped IPv6 and the well-known NAT64 `/96` translation prefix receive the same policy as their embedded IPv4 destination; the NAT64 local-use prefix is rejected. `WEBINGEST_ALLOW_PRIVATE_TARGETS=true` is an explicit local personal-use opt-in for RFC1918, loopback, and IPv6 ULA destinations; link-local, multicast, metadata, and reserved destinations remain blocked.
+
+The bundled server binds only to IPv4/IPv6 loopback. It is not an authenticated public/shared proxy and does not claim to support that deployment mode. A separately operated shared service must implement stronger authorization, quotas, rate limits, egress restrictions, audit/logging controls, and an independent security review.
+
+## 7. Redirect, timeout, response-size and cancellation requirements
+
+Redirects must be followed manually or through an equivalent mechanism that validates each new destination before connecting. Relative `Location` values must be resolved against the current URL. Redirect count must be bounded. The bundled server permits at most five hops by default.
+
+The proxy must enforce a total request timeout and maximum response size. A declared Content-Length can be used for early rejection but cannot replace streaming byte-count enforcement. When a limit is exceeded or the browser aborts the request, cancel upstream work and release sockets/readers/streams promptly.
+
+Bundled defaults:
+
+| Bound | Default |
+|---|---:|
+| Total timeout | 20,000 ms |
+| Maximum response body | 10 MiB |
+| Maximum redirects | 5 |
+| Maximum target URL length | 8 KiB |
+
+The bundled server also rejects non-identity content encodings if the upstream ignores its `Accept-Encoding: identity` request, avoiding ambiguous decompression and byte accounting.
+
+## 8. TLS requirements
+
+Strict certificate verification is enabled by default. The `strictTLS` parameter must be interpreted as an explicit opt-out only when its value is exactly `false`. An omitted parameter must mean strict verification.
+
+The bundled server uses Node HTTP/HTTPS transports exposed in its Bun runtime and maps certificate verification failures to `TLS_VERIFICATION_FAILED`. Turning strict verification off is a deliberate security reduction and must not be presented as a general network troubleshooting step.
+
+## 9. Bundled local server configuration
+
+The implementation is located at:
+
+```text
+default_proxy_server/server.js
+default_proxy_server/proxyCore.js
+```
+
+Start it from the repository root:
+
+```bash
+bun run default_proxy_server/server.js
+```
+
+Supported environment settings:
+
+| Environment variable | Default |
+|---|---:|
+| `WEBINGEST_PROXY_PORT` | `3000` |
+| `WEBINGEST_PROXY_ALLOWED_ORIGINS` | Built-in exact-origin allowlist |
+| `WEBINGEST_PROXY_TIMEOUT_MS` | `20000` |
+| `WEBINGEST_PROXY_MAX_RESPONSE_BYTES` | `10485760` |
+| `WEBINGEST_PROXY_MAX_REDIRECTS` | `5` |
+| `WEBINGEST_ALLOW_PRIVATE_TARGETS` | `false` |
+
+The server is loopback-only. Do not change its bind behaviour to an all-interface address as a substitute for a properly designed shared deployment.
+
+## 10. Compatibility guidance for custom proxies
+
+For current enhanced interoperability, a custom proxy should return the raw upstream body and these headers:
+
+- `X-WebIngest-Upstream-Status`
+- `X-WebIngest-Upstream-Content-Type`
+- `X-WebIngest-Final-URL`
+- `X-WebIngest-Response-Bytes`
+
+It should expose those headers through CORS. Proxy-generated errors should include `X-WebIngest-Proxy-Error` and a safe `X-WebIngest-Proxy-Error-Message`; a structured JSON error body is recommended.
+
+Legacy custom proxies that only return raw text/plain or HTML bodies remain supported, but the client cannot know upstream status or final redirect URL unless that metadata is exposed. Such values remain unknown instead of being inferred from the proxy's own status code.
+
+Security requirements should be matched to the proxy's deployment model. The bundled implementation is deliberately local-only. The broader compatibility contract does not require every third-party proxy to share the same internal implementation or bind address, but no implementation should expose an unrestricted unauthenticated fetch endpoint to an untrusted network.
+
+The bundled implementation varies CORS decisions on both `Origin` and `Access-Control-Request-Private-Network`; implementations caching preflight responses should likewise vary on every request header that changes the preflight response.
