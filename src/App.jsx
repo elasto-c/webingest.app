@@ -267,11 +267,22 @@ const Utils = {
     }
   },
 
+  /**
+   * Returns the FETCHABLE form of a URL:
+   *   - hash stripped (fragments are not part of a resource's identity)
+   *   - trailing slash stripped (except on root path "/")
+   *   - QUERY STRING PRESERVED
+   *
+   * The query string is part of the resource identity. Many CMS-driven
+   * sites route via query parameters — WordPress `?page_id=195`,
+   * Drupal `?q=node/12`, MediaWiki `?title=Main_Page`, custom SPAs
+   * `?route=products`, etc. Stripping the query silently turns those
+   * into the homepage and the crawler never sees the intended page.
+   */
   getCleanUrl: (url) => {
     try {
       const u = new URL(url);
       u.hash = "";
-      u.search = "";
       if (u.pathname !== "/" && u.pathname.endsWith("/")) {
         u.pathname = u.pathname.slice(0, -1);
       }
@@ -291,17 +302,59 @@ const Utils = {
     }
   },
 
+  /**
+   * Whether `target` is "under" `root` for crawl-scoping purposes.
+   *
+   * SCOPE = ORIGIN + PATHNAME ONLY.
+   * Query strings and fragments are NOT part of scope, because:
+   *   1. CMS routing often lives in the query string (?page_id=195,
+   *      ?q=node/12). If the query were part of scope, a root like
+   *      `?page_id=195` would incorrectly exclude every sibling
+   *      `?page_id=*` page AND every static asset URL (PDFs, images…)
+   *      whose path is not under `/195`.
+   *   2. Fragments are client-side only and never affect which
+   *      resource is fetched.
+   *
+   * Trailing slashes on pathnames are normalized away (except on the
+   * root path `/`) so that `/docs/` and `/docs` are treated as the
+   * same scope boundary.
+   */
   isInScope: (root, target) => {
-    try {
-      if (!target.startsWith(root)) return false;
-      if (target === root) return true;
-      if (root.endsWith("/")) return true;
-      const nextChar = target.charAt(root.length);
-      return nextChar === "/" || nextChar === "?" || nextChar === "#";
-    } catch (e) {
-      return false;
-    }
-  },
+      try {
+        const rootUrl = new URL(root);
+        const targetUrl = new URL(target);
+
+        // Normalize protocols to ensure agnostic comparison
+        rootUrl.protocol = 'https:';
+        targetUrl.protocol = 'https:';
+
+        // Strip query and hash — they are NOT part of scope.
+        rootUrl.search = '';
+        rootUrl.hash = '';
+        targetUrl.search = '';
+        targetUrl.hash = '';
+
+        // Normalize trailing slashes (except on root path)
+        if (rootUrl.pathname !== '/' && rootUrl.pathname.endsWith('/')) {
+          rootUrl.pathname = rootUrl.pathname.slice(0, -1);
+        }
+        if (targetUrl.pathname !== '/' && targetUrl.pathname.endsWith('/')) {
+          targetUrl.pathname = targetUrl.pathname.slice(0, -1);
+        }
+
+        const rootStr = rootUrl.href;
+        const targetStr = targetUrl.href;
+
+        if (!targetStr.startsWith(rootStr)) return false;
+        if (targetStr === rootStr) return true;
+        if (rootStr.endsWith("/")) return true;
+
+        const nextChar = targetStr.charAt(rootStr.length);
+        return nextChar === "/";
+      } catch (e) {
+        return false;
+      }
+    },
 
   isBinaryType: (contentType) => {
     if (!contentType) return false;
@@ -316,74 +369,210 @@ const Utils = {
     );
   },
 
+  /**
+   * Implements the URL Filter Specification v1.0
+   * Supports Scope A (Path Segment) and Scope B (Extension) logic.
+   */
   isPathMatch: (urlStr, patternStr, filterType) => {
     if (!patternStr || !patternStr.trim()) return false;
 
     try {
       const url = new URL(urlStr);
       const path = url.pathname.toLowerCase();
+      // Scope A Tokenization
+      const segments = path.split("/").filter((s) => s.length > 0);
 
       const patterns = patternStr
         .split(",")
         .map((p) => p.trim().toLowerCase())
         .filter((p) => p.length > 0);
+
       if (patterns.length === 0) return false;
 
       const extRules = patterns.filter((p) => p.startsWith("*."));
       const pathRules = patterns.filter((p) => !p.startsWith("*."));
 
+      // --- Scope B: Resource Extension Scope ---
       let matchesExt = false;
       if (extRules.length > 0) {
         matchesExt = extRules.some((rule) => {
-          const ext = rule.substring(1);
+          const ext = rule.substring(1); // e.g., ".pdf" or ".html"
+
+          // Implicit HTML Support (Pretty URLs)
           if (ext === ".html" || ext === ".htm") {
-            const isExplicitHtml =
-              path.endsWith(".html") || path.endsWith(".htm");
-            const isTrailingSlash = path.endsWith("/");
+            const isExplicit = path.endsWith(".html") || path.endsWith(".htm");
+            const isTrailing = path.endsWith("/");
             const lastSegment = path.substring(path.lastIndexOf("/") + 1);
-            const hasNoExtension =
-              !isTrailingSlash && !lastSegment.includes(".");
-            return isExplicitHtml || isTrailingSlash || hasNoExtension;
+            const hasNoExt = !isTrailing && !lastSegment.includes(".");
+            if (isExplicit || isTrailing || hasNoExt) return true;
           }
           return path.endsWith(ext);
         });
       }
 
+      // --- Scope A: Path Segment Scope ---
       let matchesPath = false;
       if (pathRules.length > 0) {
-        const segments = path.split("/").filter((s) => s.length > 0);
         matchesPath = pathRules.some((rule) => {
           const cleanRule = rule.replace(/^\/+|\/+$/g, "");
 
-          if (cleanRule.startsWith("*") && cleanRule.endsWith("*")) {
-            const core = cleanRule.slice(1, -1);
-            return segments.some((s) => s.includes(core));
-          }
-          if (cleanRule.startsWith("*")) {
-            const suffix = cleanRule.slice(1);
-            return segments.some((s) => s.endsWith(suffix));
-          }
-          if (cleanRule.endsWith("*")) {
-            const prefix = cleanRule.slice(0, -1);
-            return segments.some((s) => s.startsWith(prefix));
-          }
-          return segments.some((s) => s === cleanRule);
+          return segments.some((segment) => {
+            // Infix: *value*
+            if (cleanRule.startsWith("*") && cleanRule.endsWith("*")) {
+              return segment.includes(cleanRule.slice(1, -1));
+            }
+            // Suffix: *value
+            if (cleanRule.startsWith("*")) {
+              return segment.endsWith(cleanRule.slice(1));
+            }
+            // Prefix: value*
+            if (cleanRule.endsWith("*")) {
+              return segment.startsWith(cleanRule.slice(0, -1));
+            }
+            // Exact match
+            return segment === cleanRule;
+          });
         });
       }
 
+      // --- Mode Logic Matrix ---
       if (filterType === "exclude") {
         return matchesPath || matchesExt;
       } else {
+        // Mode A: Include logic (Mixed patterns use AND, otherwise OR)
         if (pathRules.length > 0 && extRules.length > 0) {
           return matchesPath && matchesExt;
         }
-        if (pathRules.length > 0) return matchesPath;
-        if (extRules.length > 0) return matchesExt;
-        return false;
+        return matchesPath || matchesExt;
       }
     } catch (e) {
+      console.error("Filter Error", e);
       return false;
     }
+  },
+
+  /**
+   * ROBUST STATIC LINK EXTRACTION (v1.0)
+   * ------------------------------------------------------------
+   * Extracts EVERY navigational URL present in the raw HTML —
+   * with NO dependence on JavaScript rendering, no dependence
+   * on iframe availability, and no dependence on the page's
+   * scripts running successfully.
+   *
+   * Why this exists:
+   *   The iframe-based `performExtraction` runs the page's JS
+   *   and then queries the rendered DOM. That captures JS-
+   *   generated links, but it ALSO loses links that the page's
+   *   own scripts hide / remove / move (e.g. Elementor tab
+   *   widgets that strip inactive tab content, accordions that
+   *   collapse panels, lazy loaders that swaps data-uri for
+   *   href, React/Vue hydration that strips server-rendered
+   *   anchors before re-rendering, etc.).
+   *
+   * Strategy:
+   *   1. Parse the HTML statically (no scripts, no resources).
+   *   2. Collect every standard hyperlink / area / iframe / meta
+   *      refresh / SPA data-attribute / navigational <link>.
+   *   3. Also run a regex sweep over the RAW bytes so malformed
+   *      HTML, content inside <template>, escaped attribute
+   *      values, and broken parsers can never silently drop a
+   *      link.
+   *   4. Resolve every candidate against baseUrl, filter
+   *      internal-only, dedupe.
+   *
+   * The result is the ground-truth baseline of links that the
+   * page declared in its source. The iframe render can only
+   * ADD to this set, never subtract from it.
+   */
+  extractLinksFromRawHtml: (html, baseUrl) => {
+    if (!html || typeof html !== "string") return [];
+    const currentPageNormalized = Utils.normalizeUrl(baseUrl);
+    const seen = new Set();
+
+    const push = (hrefRaw) => {
+      if (!hrefRaw || typeof hrefRaw !== "string") return;
+      const trimmed = hrefRaw.trim();
+      if (!trimmed) return;
+      // Skip pure fragments and javascript: / mailto: / tel: / data:
+      if (/^(#|javascript:|mailto:|tel:|data:|blob:|about:)/i.test(trimmed))
+        return;
+      try {
+        const abs = new URL(trimmed, baseUrl).href;
+        if (!Utils.isInternal(baseUrl, abs)) return;
+        if (Utils.normalizeUrl(abs) === currentPageNormalized) return;
+        seen.add(abs);
+      } catch {
+        /* malformed — ignore */
+      }
+    };
+
+    // --- PASS 1: Static DOM parse (no scripts, no resources) ----------
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(html, "text/html");
+
+      // (a) Standard hyperlinks and image maps
+      doc
+        .querySelectorAll("a[href], area[href]")
+        .forEach((el) => push(el.getAttribute("href")));
+
+      // (b) Iframes — often the only link to a child page on SPA shells
+      doc.querySelectorAll("iframe[src]").forEach((el) =>
+        push(el.getAttribute("src")),
+      );
+
+      // (c) Navigational <link> rels only (skip stylesheets, preloads, etc.)
+      const NAVIGATIONAL_RELS = [
+        "canonical",
+        "alternate",
+        "shortlink",
+        "prev",
+        "next",
+        "amphtml",
+      ];
+      doc.querySelectorAll("link[href]").forEach((el) => {
+        const rel = (el.getAttribute("rel") || "").toLowerCase().trim();
+        if (!rel) return;
+        const rels = rel.split(/\s+/);
+        if (rels.some((r) => NAVIGATIONAL_RELS.includes(r))) {
+          push(el.getAttribute("href"));
+        }
+      });
+
+      // (d) SPA / framework data attributes
+      doc
+        .querySelectorAll("[data-href], [data-url], [data-src]")
+        .forEach((el) => {
+          push(el.getAttribute("data-href"));
+          push(el.getAttribute("data-url"));
+          push(el.getAttribute("data-src"));
+        });
+
+      // (e) Meta refresh redirects
+      doc
+        .querySelectorAll('meta[http-equiv="refresh" i]')
+        .forEach((el) => {
+          const content = el.getAttribute("content") || "";
+          const match = content.match(/url\s*=\s*(.+)$/i);
+          if (match) push(match[1].trim());
+        });
+    } catch (e) {
+      // If DOMParser itself throws, the regex pass below still covers us.
+      console.warn("Static DOM link parse failed, regex fallback only:", e);
+    }
+
+    // --- PASS 2: Regex sweep over the raw bytes ----------------------
+    // Catches anything DOMParser might silently drop: malformed tags,
+    // content inside <template>, escaped attribute values, broken
+    // nesting, duplicate attributes, etc.
+    const attrRegex =
+      /(?:\shref|data-href|data-url|data-src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+    let m;
+    while ((m = attrRegex.exec(html)) !== null) {
+      push(m[1] ?? m[2] ?? m[3]);
+    }
+
+    return Array.from(seen);
   },
 };
 
@@ -473,8 +662,7 @@ const useWebIngestCrawler = () => {
 
   const clearLogs = () => setLogs([]);
 
-  // --- Network Layer ---
-  const fetchRawHtml = async (targetUrl, proxyConfig, signal) => {
+  const fetchRawHtml = async (targetUrl, proxyConfig, strictTLS, signal) => {
     try {
       const fetchUrl = Utils.getCleanUrl(targetUrl);
       const baseUrl =
@@ -482,7 +670,7 @@ const useWebIngestCrawler = () => {
           ? proxyConfig.url
           : DEFAULT_PROXY;
       const separator = baseUrl.includes("?") ? "&" : "?";
-      const proxyUrl = `${baseUrl}${separator}url=${encodeURIComponent(fetchUrl)}`;
+      const proxyUrl = `${baseUrl}${separator}url=${encodeURIComponent(fetchUrl)}&strictTLS=${Boolean(strictTLS)}`;
 
       const response = await fetch(proxyUrl, { signal });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -497,8 +685,19 @@ const useWebIngestCrawler = () => {
     }
   };
 
-  // --- DOM Extraction Layer ("The Smart Race") ---
   const renderAndExtract = async (htmlContent, baseUrl, waitSeconds) => {
+    // =====================================================================
+    // STATIC LINK EXTRACTION (GROUND-TRUTH BASELINE)
+    // ---------------------------------------------------------------------
+    // Run BEFORE any iframe rendering. This guarantees we never lose a
+    // link that was declared in the raw HTML, even if the page's own JS
+    // later hides / removes / moves it (Elementor tab widgets, accordions,
+    // lazy loaders, framework hydration that swaps server-rendered
+    // anchors, etc.). The iframe pass can only ADD to this set.
+    // =====================================================================
+    const staticLinks = Utils.extractLinksFromRawHtml(htmlContent, baseUrl);
+    const staticLinkSet = new Set(staticLinks);
+
     return new Promise((resolve) => {
       const iframe = document.createElement("iframe");
       Object.assign(iframe.style, {
@@ -528,28 +727,84 @@ const useWebIngestCrawler = () => {
         clearTimeout(failsafeTimer);
       };
 
-      const finish = async (trigger) => {
-        if (isFinished) return;
-        isFinished = true;
+      const injectHydrationShim = (html, realUrl) => {
+        // We strictly assume the realUrl is valid because it passed the crawler start check.
+        const shimScript = `
+            <script>
+              (function() {
+                try {
+                  const targetOrigin = "${realUrl}";
+                  const OriginalURL = window.URL;
 
+                  // Define the Proxy Constructor
+                  window.URL = function(url, base) {
+                    // 1. If base is not provided, standard behavior (relative to document, likely srcdoc, might fail)
+                    // 2. If base IS provided, we check if it's the toxic 'about:srcdoc'
+                    if (base && (base === 'about:srcdoc' || base === window.location.href)) {
+                      return new OriginalURL(url, targetOrigin);
+                    }
+                    return new OriginalURL(url, base);
+                  };
+
+                  // Copy static methods to ensure full compatibility
+                  window.URL.createObjectURL = OriginalURL.createObjectURL;
+                  window.URL.revokeObjectURL = OriginalURL.revokeObjectURL;
+                  if (OriginalURL.canParse) window.URL.canParse = OriginalURL.canParse;
+
+                  // OPTIONAL: Shim window.origin if the app checks it
+                  // (Note: window.location is usually read-only/unconfigurable in iframes,
+                  // so we focus on the URL constructor which is the source of the crash)
+                } catch(e) {
+                  console.warn("WebIngest Shim Error:", e);
+                }
+              })();
+            </script>
+          `;
+
+        // Prepend to HTML so it runs before any framework bundles
+        return shimScript + html;
+      };
+
+      /**
+       * Reusable Extraction Logic
+       * Now supports <area> discovery and circular link filtering.
+       */
+      const performExtraction = async (doc) => {
         try {
-          const doc = iframe.contentDocument;
-          if (!doc) throw new Error("Access Denied");
-
+          if (!doc) return null;
           const title = doc.querySelector("title")?.innerText || "No Title";
           const description =
             doc.querySelector('meta[name="description"]')?.content || "";
 
-          const rawLinks = Array.from(doc.querySelectorAll("a[href]"))
-            .map((a) => {
+          // 1. DISCOVERY: Targeted selection of both standard links and image maps
+          const linkElements = doc.querySelectorAll("a[href], area[href]");
+          const currentPageNormalized = Utils.normalizeUrl(baseUrl);
+
+          const rawLinks = Array.from(linkElements)
+            .map((el) => {
               try {
-                return new URL(a.href || a.getAttribute("href"), baseUrl).href;
+                const hrefAttr = el.getAttribute("href");
+                if (!hrefAttr) return null;
+                // Resolve the link relative to the current page's baseUrl
+                return new URL(hrefAttr, baseUrl).href;
               } catch (e) {
                 return null;
               }
             })
-            .filter((u) => u && Utils.isInternal(baseUrl, u));
+            .filter((u) => {
+              if (!u) return false;
+              if (!Utils.isInternal(baseUrl, u)) return false;
 
+              // 2. CIRCULAR FILTER: Prevents the page from adding itself as a child.
+              // Note: Because normalizeUrl preserves hashes, links like "page#section"
+              // are NOT considered circular and will correctly be discovered as [anchor].
+              return Utils.normalizeUrl(u) !== currentPageNormalized;
+            });
+
+          // Clean up noise before converting to markdown
+          // Note: If using iframe.contentDocument, modifying doc directly affects the live frame, which is fine as we are done.
+          // If using DOMParser, it's a detached DOM, also fine.
+          const cleanNode = doc.body ? doc.body.cloneNode(true) : doc;
           [
             "script",
             "style",
@@ -560,53 +815,107 @@ const useWebIngestCrawler = () => {
             "meta",
             "header",
           ].forEach((tag) => {
-            doc.querySelectorAll(tag).forEach((el) => el.remove());
+            cleanNode.querySelectorAll(tag).forEach((el) => el.remove());
           });
 
-          let markdown = "";
+          const markdown = await htmlToMarkdown(cleanNode.innerHTML, baseUrl);
 
-          // htmlToMarkdown
-          if (doc.body) {
-            markdown = await htmlToMarkdown(doc.body.innerHTML, baseUrl);
-          }
-
-          cleanup();
-          resolve({
-            title,
-            description,
-            links: rawLinks,
-            markdown: markdown, // .replace(/\n\s*\n\s*\n/g, "\n\n").trim()
-          });
+          return { title, description, links: rawLinks, markdown };
         } catch (e) {
-          cleanup();
-          resolve({
-            title: "Error",
-            links: [],
-            markdown: `_Extraction Error: ${e.message}_`,
-          });
+          console.error("Extraction error", e);
+          return null;
         }
       };
 
+      const finish = async (trigger) => {
+        if (isFinished) return;
+        isFinished = true;
+
+        let result = null;
+
+        // TIER 1 & 2 Logic: Attempt IFrame Extraction unless it's a hard timeout
+        if (trigger !== "hard_timeout") {
+          try {
+            if (iframe.contentDocument) {
+              result = await performExtraction(iframe.contentDocument);
+            }
+          } catch (e) {
+            log(`IFrame extraction failed, shifting to fallback.`, "warning");
+          }
+        }
+
+        // TIER 3 Logic: Fallback Case
+        // If Tier 1 produced empty content, or Tier 2 (Hard Stop) occurred
+        if (
+          !result ||
+          !result.markdown ||
+          result.markdown.trim() === "" ||
+          trigger === "hard_timeout"
+        ) {
+          log(
+            `Using Tier 3 Fallback (Raw Source) for ${baseUrl.slice(0, 30)}...`,
+            "warning",
+          );
+          const parser = new DOMParser();
+          const fallbackDoc = parser.parseFromString(htmlContent, "text/html");
+          const fallbackResult = await performExtraction(fallbackDoc);
+
+          if (fallbackResult) {
+            result = fallbackResult;
+          }
+        }
+
+        // =================================================================
+        // LINK MERGE — the heart of the fix.
+        // -----------------------------------------------------------------
+        // Whatever Tier 1 / Tier 3 produced, merge it with the static link
+        // baseline we computed up-front. This guarantees we can NEVER
+        // lose a link that was declared in the raw HTML, while still
+        // keeping any extra links that the iframe's JS hydration revealed.
+        // =================================================================
+        if (result) {
+          const merged = new Set(staticLinkSet);
+          (result.links || []).forEach((l) => merged.add(l));
+          result.links = Array.from(merged);
+        } else {
+          // If even Tier 3 failed, we still hand back the static link set
+          // — the crawler can still descend into those URLs.
+          result = {
+            title: "Extraction Failed",
+            description: "",
+            links: staticLinks,
+            markdown:
+              "_Error: Content could not be rendered or recovered from source._",
+          };
+        }
+
+        cleanup();
+        resolve(result);
+      };
+
+      // Tier 2: The Hard Stop (Safety Net)
       failsafeTimer = setTimeout(() => {
         finish("hard_timeout");
       }, HARD_TIMEOUT);
 
       document.body.appendChild(iframe);
       activeIframesRef.current.add(iframe);
-      iframe.srcdoc = htmlContent;
+      iframe.srcdoc = injectHydrationShim(htmlContent, baseUrl);
 
+      // Tier 1: The Optimal Snapshot
       poller = setInterval(() => {
         if (isFinished) return;
         const doc = iframe.contentDocument;
         if (!doc) return;
 
-        if (doc.readyState === "complete") {
-          finish("tier1_complete");
-        } else if (doc.readyState === "interactive") {
+        // Completeness-First Logic:
+        // Ignore 'complete' event speed optimizations.
+        // Wait for the Grace Timer to expire to allow JS hydration.
+        if (doc.readyState === "interactive" || doc.readyState === "complete") {
           if (!hasGracePeriodStarted) {
             hasGracePeriodStarted = true;
             graceTimer = setTimeout(() => {
-              finish("tier2_grace_expired");
+              finish("tier1_grace_expired");
             }, gracePeriodMs);
           }
         }
@@ -614,46 +923,116 @@ const useWebIngestCrawler = () => {
     });
   };
 
-  // --- Main Generator ---
   const generateOutput = (treeRoot, pageMap, rootUrl, config) => {
-    const { sizeLimit, includeApiContent } = config;
+    const {
+      sizeLimit,
+      includeApiContent,
+      depth,
+      waitDuration,
+      urlFilter,
+      linksPerPage,
+      pageLimit,
+    } = config;
     const date = new Date().toISOString();
 
-    // Only apply limit if enabled
     const limitBytes = sizeLimit.enabled
       ? sizeLimit.value * 1024
       : Number.MAX_SAFE_INTEGER;
     let currentTotalBytes = 0;
 
-    // Summary
+    // Helper to identify "Content Nodes" (saved pages/resources)
+    // Blocked nodes are EXCLUDED from being content
+    const isContentNode = (url) => {
+      const type = pageMap[url]?.type;
+      return ["page", "api", "error"].includes(type);
+    };
+
+    // Count content nodes for summary
+    const ingestedCount = Object.keys(pageMap).filter(isContentNode).length;
+
+    // Enhanced Summary with Config
     const summary = [
       `---`,
       `source_url: ${rootUrl}`,
       `generated_at: ${date}`,
-      `generator: WebIngest`,
-      `pages_crawled: ${Object.keys(pageMap).filter((k) => pageMap[k]?.type === "page").length}`,
-      sizeLimit.enabled
-        ? `size_limit_kb: ${sizeLimit.value}`
-        : `size_limit: unlimited`,
-      `include_api_content: ${includeApiContent}`,
+      `generator: webingest.app`,
+      `pages_crawled: ${ingestedCount}`,
+      `config:`,
+      `  depth: ${depth}`,
+      `  wait_duration: ${waitDuration}s`,
+      `  include_api_content: ${includeApiContent}`,
+      `  page_limit: ${pageLimit.enabled ? pageLimit.value : "unlimited"}`,
+      `  size_limit_kb: ${sizeLimit.enabled ? sizeLimit.value : "unlimited"}`,
+      `  links_per_page_limit: ${linksPerPage.enabled ? linksPerPage.value : "unlimited"}`,
+      `  url_filter:`,
+      `    type: ${urlFilter.type}`,
+      `    pattern: "${urlFilter.pattern || "none"}"`,
       `---`,
       ``,
     ].join("\n");
     currentTotalBytes += summary.length;
 
-    // Directory
+    /**
+     * Directory Pruning Logic
+     * Rule 1: Blocked nodes are NEVER visible.
+     * Rule 2: Anchors are visible ONLY if the immediate parent is a content node.
+     * Rule 3: Transitive (Discovery) nodes are visible ONLY if they lead to content.
+     */
+    const isVisibleInDir = (node, parentIsContent = false) => {
+      const data = pageMap[node.url];
+      const type = data?.type;
+
+      if (type === "blocked") return false;
+      if (type === "anchor") return parentIsContent;
+      if (isContentNode(node.url)) return true;
+
+      // Transitive check: does this branch lead to content?
+      // Pass false for parentIsContent because this node (discovery/transitive) is NOT content
+      return node.children?.some((c) =>
+        isVisibleInDir(c, isContentNode(node.url)),
+      );
+    };
+
     const dirLines = [`# Directory Structure\n`];
-    const printTree = (node, prefix = "", isLast = true) => {
+    const printTree = (
+      node,
+      prefix = "",
+      isLast = true,
+      parentIsContent = false,
+    ) => {
+      if (!isVisibleInDir(node, parentIsContent)) return;
+
       const isRoot = node.url === rootUrl;
       const displayUrl = isRoot ? "/" : node.url.replace(rootUrl, "") || "/";
       const marker = isRoot ? "" : isLast ? "└── " : "├── ";
-      const type =
-        pageMap[node.url]?.type ||
-        (node.url.includes("#") ? "anchor" : "pending");
-      dirLines.push(`${prefix}${marker}${displayUrl} [${type}]`);
+
+      const data = pageMap[node.url];
+      let typeToDisplay =
+        data?.type || (node.url.includes("#") ? "anchor" : "pending");
+
+      // Label as transitive if it was just for discovery
+      if (typeToDisplay === "discovery") typeToDisplay = "transitive";
+
+      // Edge case: if root URL is discovery (didn't match include filter), label as transitive
+      if (isRoot && !isContentNode(node.url)) typeToDisplay = "transitive";
+
+      dirLines.push(`${prefix}${marker}${displayUrl} [${typeToDisplay}]`);
+
       const newPrefix = prefix + (isRoot ? "" : isLast ? "    " : "│   ");
-      node.children?.forEach((c, i) =>
-        printTree(c, newPrefix, i === node.children.length - 1),
+
+      const currentIsContent = isContentNode(node.url);
+
+      const visibleChildren = (node.children || []).filter((c) =>
+        isVisibleInDir(c, currentIsContent),
+      );
+
+      visibleChildren.forEach((c, i) =>
+        printTree(
+          c,
+          newPrefix,
+          i === visibleChildren.length - 1,
+          currentIsContent,
+        ),
       );
     };
     printTree(treeRoot);
@@ -661,7 +1040,6 @@ const useWebIngestCrawler = () => {
     const directory = dirLines.join("\n");
     currentTotalBytes += directory.length;
 
-    // Content
     const contentLines = [];
     const visited = new Set();
     let truncated = false;
@@ -683,7 +1061,7 @@ const useWebIngestCrawler = () => {
           data.description ? `Description: ${data.description}` : "",
           data.type === "api" ? `Type: API / Leaf Node` : "",
           `\ncontent:`,
-          `\`\`\``,
+          `\`\`\`Markdown`,
           data.markdown || "_Empty_",
           `\`\`\``,
           `\n${"-".repeat(40)}\n`,
@@ -714,7 +1092,6 @@ const useWebIngestCrawler = () => {
     });
   };
 
-  // --- Controller ---
   const start = async (url, config) => {
     const rootUrlRaw = Utils.normalizeUrl(url);
     if (!rootUrlRaw) {
@@ -737,15 +1114,94 @@ const useWebIngestCrawler = () => {
     const tree = { url: rootClean, children: [] };
     const queue = [{ url: rootClean, currentDepth: 0, parentNode: tree }];
 
+    // Strict Page Limit Counter
+    let ingestedCount = 0;
+
     log(`Starting ingest for ${rootClean}`);
+
+    /**
+     * Add discovered links to the crawl queue.
+     *
+     * Anchor handling v2:
+     *   A link is an "in-page anchor" if and only if, after stripping
+     *   its hash, it points to the SAME resource as the parent page
+     *   that produced the link. Examples:
+     *
+     *     parent = https://site/?page_id=195
+     *       ?page_id=195#section       → ANCHOR (same resource)
+     *       ?page_id=195#               → ANCHOR (same resource, empty fragment)
+     *       ?page_id=118                → real link (different page)
+     *       /wp-content/x/Plots.pdf#    → real link (different resource — a PDF)
+     *       /wp-content/x/Plots.pdf#page=5 → real link (PDF + page anchor)
+     *
+     *   The previous implementation treated ANY URL containing "#" as
+     *   an anchor, which silently dropped legitimate resource URLs
+     *   that happen to carry fragments (PDFs with page anchors, gallery
+     *   deep links, etc.).
+     *
+     * Dedup rules:
+     *   - Real links are deduped by their CLEANED form (hash-stripped)
+     *     so `Plots.pdf` and `Plots.pdf#page=5` only queue one fetch.
+     *   - In-page anchors are deduped by their ORIGINAL form (with hash)
+     *     so each unique in-page fragment is recorded once in the
+     *     directory tree.
+     */
+    const addLinksToQueue = (links, currentDepth, parentNode, parentUrl) => {
+      let added = 0;
+      const parentClean = Utils.getCleanUrl(parentUrl);
+
+      for (const link of links) {
+        if (config.linksPerPage.enabled && added >= config.linksPerPage.value)
+          break;
+
+        // Strip hash for fetching / queueing / dedup. Keep the query.
+        const cleanedLink = Utils.getCleanUrl(link);
+        if (!cleanedLink || !Utils.isInScope(rootClean, cleanedLink))
+          continue;
+
+        // An "anchor" is an in-page jump link: same resource as the
+        // parent page, just with a #fragment.
+        const isAnchor = cleanedLink === parentClean;
+
+        if (isAnchor) {
+          // Dedup anchors by their ORIGINAL form (with hash) so each
+          // unique in-page fragment gets its own directory entry.
+          const originalNorm = Utils.normalizeUrl(link);
+          if (!originalNorm || treeGlobalSet.has(originalNorm)) continue;
+          treeGlobalSet.add(originalNorm);
+          parentNode.children.push({ url: originalNorm, children: [] });
+          map[originalNorm] = {
+            type: "anchor",
+            url: originalNorm,
+            title: "Jump Link",
+            markdown: "",
+          };
+          added++;
+        } else {
+          // Real link. Dedup by cleaned form so we don't queue the same
+          // resource twice (e.g. `Plots.pdf` and `Plots.pdf#page=5`).
+          if (treeGlobalSet.has(cleanedLink)) continue;
+          treeGlobalSet.add(cleanedLink);
+          const child = { url: cleanedLink, children: [] };
+          parentNode.children.push(child);
+          added++;
+          queue.push({
+            url: cleanedLink,
+            currentDepth: currentDepth + 1,
+            parentNode: child,
+          });
+        }
+      }
+    };
 
     try {
       while (queue.length > 0) {
         if (abortControllerRef.current.signal.aborted) break;
 
+        // TERMINATION CHECK: Strict Page Limit
         if (
           config.pageLimit.enabled &&
-          visitedFetch.size >= config.pageLimit.value
+          ingestedCount >= config.pageLimit.value
         ) {
           log(`Page limit (${config.pageLimit.value}) reached.`, "warning");
           break;
@@ -755,17 +1211,47 @@ const useWebIngestCrawler = () => {
 
         await Promise.all(
           batch.map(async ({ url: currUrl, currentDepth, parentNode }) => {
+            // Re-check limit inside batch to prevent over-fetching
+            if (
+              config.pageLimit.enabled &&
+              ingestedCount >= config.pageLimit.value
+            )
+              return;
+
             if (visitedFetch.has(currUrl)) return;
             visitedFetch.add(currUrl);
 
-            const isApiCandidate = EndpointIntelliSense.isCandidate(currUrl);
-            log(
-              `${isApiCandidate ? "Probing API" : "Rehydrating"}: ${currUrl.slice(0, 40)}`,
-            );
+            // 1. Check Exclusion (Strict Block)
+            const hasFilter =
+              config.urlFilter.pattern &&
+              config.urlFilter.pattern.trim().length > 0;
+            if (hasFilter && config.urlFilter.type === "exclude") {
+              if (
+                Utils.isPathMatch(currUrl, config.urlFilter.pattern, "exclude")
+              ) {
+                log(
+                  `Blocked by exclude filter: ${currUrl.slice(0, 30)}`,
+                  "warning",
+                );
+                map[currUrl] = { type: "blocked", url: currUrl };
+                return;
+              }
+            }
+
+            // 2. Determine match type
+            // In include mode, if it doesn't match filter, we process for discovery only
+            const isFilteredMatch =
+              !hasFilter ||
+              config.urlFilter.type !== "include" ||
+              Utils.isPathMatch(currUrl, config.urlFilter.pattern, "include");
+
+            const label = isFilteredMatch ? "Ingesting" : "Probing";
+            log(`${label}: ${currUrl.slice(0, 40)}`);
 
             const result = await fetchRawHtml(
               currUrl,
               config.proxy,
+              config.strictTLS,
               abortControllerRef.current.signal,
             );
             if (!result) {
@@ -773,114 +1259,78 @@ const useWebIngestCrawler = () => {
               return;
             }
 
-            let pageData = {};
             const classification = EndpointIntelliSense.classify(
               result.contentType,
               result.content,
             );
+            const isHtml =
+              classification === "HTML" || result.content.includes("<html");
 
-            if (
-              classification === "API" ||
-              Utils.isBinaryType(result.contentType)
-            ) {
-              let contentMd = "";
-              if (Utils.isBinaryType(result.contentType)) {
-                contentMd = "[contains_non_text_content]";
+            // 3. Logic Branch
+            if (isFilteredMatch) {
+              // --- CASE A: Content Match ---
+              if (isHtml) {
+                const parsed = await renderAndExtract(
+                  result.content,
+                  currUrl,
+                  config.waitDuration,
+                );
+                map[currUrl] = { type: "page", ...parsed, url: currUrl };
+                ingestedCount++; // COUNT INCREMENT
+
+                if (currentDepth < config.depth) {
+                  addLinksToQueue(parsed.links, currentDepth, parentNode, currUrl);
+                }
               } else {
-                contentMd =
-                  result.size > 8192
-                    ? result.content.substring(0, 8192) + "... [Truncated]"
-                    : result.content;
-                if (!contentMd.trim())
+                // API / Binary
+                let contentMd = "";
+                if (Utils.isBinaryType(result.contentType)) {
                   contentMd = "[contains_non_text_content]";
+                } else {
+                  contentMd =
+                    result.size > 8192
+                      ? result.content.substring(0, 8192) + "... [Truncated]"
+                      : result.content;
+                }
+                map[currUrl] = {
+                  type: "api",
+                  url: currUrl,
+                  title: "Resource",
+                  description: result.contentType || "API Response",
+                  markdown: contentMd,
+                };
+                if (config.includeApiContent) ingestedCount++; // COUNT INCREMENT (only if enabled)
               }
-              pageData = {
-                type: "api",
-                url: currUrl,
-                title: "Text Resource",
-                description: result.contentType || "API Response",
-                markdown: contentMd,
-              };
-            } else if (
-              classification === "HTML" ||
-              result.content.includes("<html")
-            ) {
+            } else if (isHtml) {
+              // --- CASE B: Discovery Mode (Transitive) ---
+              // Fetch to finding links, but DO NOT count towards limit, DO NOT save content
               const parsed = await renderAndExtract(
                 result.content,
                 currUrl,
                 config.waitDuration,
               );
-              pageData = { type: "page", ...parsed, url: currUrl };
+              map[currUrl] = { type: "discovery", url: currUrl };
 
               if (currentDepth < config.depth) {
-                let added = 0;
-                for (const link of parsed.links) {
-                  if (
-                    config.linksPerPage.enabled &&
-                    added >= config.linksPerPage.value
-                  )
-                    break;
-
-                  const normLink = Utils.normalizeUrl(link);
-                  if (!normLink) continue;
-
-                  // URL FILTER (Context-Aware)
-                  if (
-                    config.urlFilter.pattern &&
-                    config.urlFilter.pattern.trim().length > 0
-                  ) {
-                    const isMatch = Utils.isPathMatch(
-                      normLink,
-                      config.urlFilter.pattern,
-                      config.urlFilter.type,
-                    );
-                    if (config.urlFilter.type === "include" && !isMatch)
-                      continue; // Not in allowed set
-                    if (config.urlFilter.type === "exclude" && isMatch)
-                      continue; // Is in blocked set
-                  }
-
-                  if (
-                    !Utils.isInScope(rootClean, normLink) ||
-                    treeGlobalSet.has(normLink)
-                  )
-                    continue;
-
-                  const child = { url: normLink, children: [] };
-                  treeGlobalSet.add(normLink);
-                  parentNode.children.push(child);
-                  added++;
-
-                  if (normLink.includes("#"))
-                    map[normLink] = {
-                      type: "anchor",
-                      url: normLink,
-                      title: "Jump Link",
-                      markdown: "",
-                    };
-                  else
-                    queue.push({
-                      url: normLink,
-                      currentDepth: currentDepth + 1,
-                      parentNode: child,
-                    });
-                }
+                addLinksToQueue(parsed.links, currentDepth, parentNode, currUrl);
               }
-            } else {
-              pageData = {
-                type: "api",
-                url: currUrl,
-                title: "Resource",
-                description: result.contentType,
-                markdown: result.content.substring(0, 8192),
-              };
             }
-            map[currUrl] = pageData;
           }),
         );
 
-        const total = visitedFetch.size + queue.length;
-        setProgress(Math.round((visitedFetch.size / total) * 100));
+        // PROGRESS CALCULATION
+        if (config.pageLimit.enabled) {
+          // Progress based on limit
+          const pct = Math.round(
+            (ingestedCount / config.pageLimit.value) * 100,
+          );
+          setProgress(Math.min(pct, 100));
+        } else {
+          // Progress based on queue (Infinite/Standard mode)
+          const total = visitedFetch.size + queue.length;
+          setProgress(Math.round((visitedFetch.size / total) * 100));
+        }
+
         await new Promise((r) => setTimeout(r, 100));
       }
 
@@ -1048,105 +1498,169 @@ const SegmentedControl = ({ value, options, onChange, disabled }) => (
   </div>
 );
 
-const ConfigPanel = ({ config, setConfig, isLocked, onShowSpec }) => {
+const Toggle = ({ enabled, onClick, disabled, visible = true }) => {
+  if (!visible) return <div className="w-7 h-4" />; // Placeholder for alignment
+
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      className={`w-7 h-4 flex items-center rounded-full px-0.5 transition-colors ${
+        enabled ? "bg-indigo-600" : "bg-gray-300 dark:bg-gray-700"
+      } ${disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}`}
+    >
+      <div
+        className={`w-3 h-3 rounded-full bg-white transition-transform shadow-sm ${
+          enabled ? "translate-x-3" : "translate-x-0"
+        }`}
+      />
+    </button>
+  );
+};
+
+const ConfigItem = ({
+  icon: Icon,
+  title,
+  description,
+  enabled,
+  onToggle,
+  control,
+  footerAction,
+  disabled,
+  hideToggle = false,
+}) => (
+  <div className="py-4 border-b border-gray-200/50 dark:border-gray-800/50 last:border-0">
+    {/* Row 1: Header + Toggle */}
+    <div className="flex items-center justify-between mb-2">
+      <div className="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
+        <Icon className="w-4 h-4 text-gray-400 dark:text-gray-500" />
+        {title}
+      </div>
+      <Toggle
+        enabled={enabled}
+        onClick={onToggle}
+        disabled={disabled}
+        visible={!hideToggle}
+      />
+    </div>
+
+    {/* Row 2: Description */}
+    <p className="text-xs text-gray-500 dark:text-gray-500 mb-3 leading-relaxed max-w-[95%]">
+      {description}
+    </p>
+
+    {/* Row 3: Control */}
+    {control && <div className="mb-2 w-full">{control}</div>}
+
+    {/* Row 4: Footer Action */}
+    {footerAction && <div className="text-xs mt-1">{footerAction}</div>}
+  </div>
+);
+
+const ConfigPanel = ({ config, setConfig, isLocked }) => {
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   return (
-    <div className="bg-gray-900 rounded-xl border border-gray-800 overflow-hidden">
+    <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 overflow-hidden shadow-sm dark:shadow-none">
       {/* HEADER */}
-      <div className="p-4 border-b border-gray-800 flex items-center gap-2 text-gray-300">
+      <div className="p-4 border-b border-gray-200 dark:border-gray-800 flex items-center gap-2 text-gray-700 dark:text-gray-300">
         <Settings className="w-4 h-4" />{" "}
         <h3 className="font-semibold">Configuration</h3>
       </div>
 
-      <div className="p-5 space-y-5">
-        {/* ALWAYS VISIBLE: TOTAL PAGE LIMIT */}
-        <div>
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-medium text-gray-300 flex items-center gap-2">
-              <FileDigit className="w-4 h-4 text-gray-500" /> Total Page Limit
-            </span>
-            <button
-              onClick={() =>
-                !isLocked &&
-                setConfig({
-                  ...config,
-                  pageLimit: {
-                    ...config.pageLimit,
-                    enabled: !config.pageLimit.enabled,
-                  },
-                })
-              }
-              className={`w-9 h-5 flex items-center rounded-full px-1 transition-colors ${config.pageLimit.enabled ? "bg-indigo-600" : "bg-gray-700"}`}
-              disabled={isLocked}
-            >
-              <div
-                className={`w-3 h-3 rounded-full bg-white transition-transform ${config.pageLimit.enabled ? "translate-x-4" : "translate-x-0"}`}
+      <div className="px-5 py-2">
+        {/* TOTAL PAGE LIMIT */}
+        <ConfigItem
+          icon={FileDigit}
+          title="Total Page Limit"
+          description="Maximum number of unique pages to fetch during the crawl session."
+          enabled={config.pageLimit.enabled}
+          disabled={isLocked}
+          onToggle={() =>
+            !isLocked &&
+            setConfig({
+              ...config,
+              pageLimit: {
+                ...config.pageLimit,
+                enabled: !config.pageLimit.enabled,
+              },
+            })
+          }
+          control={
+            config.pageLimit.enabled && (
+              <input
+                type="number"
+                min="1"
+                value={config.pageLimit.value}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    pageLimit: {
+                      ...config.pageLimit,
+                      value: Number(e.target.value),
+                    },
+                  })
+                }
+                disabled={isLocked}
+                className="w-full h-9 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-lg px-3 text-sm text-gray-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-colors"
               />
-            </button>
-          </div>
-          {config.pageLimit.enabled && (
-            <input
-              type="number"
-              min="1"
-              value={config.pageLimit.value}
-              onChange={(e) =>
-                setConfig({
-                  ...config,
-                  pageLimit: {
-                    ...config.pageLimit,
-                    value: Number(e.target.value),
-                  },
-                })
-              }
-              disabled={isLocked}
-              className="w-full h-9 bg-gray-950 border border-gray-700 rounded-lg px-3 text-sm text-white focus:outline-none focus:border-indigo-500 transition-colors"
-            />
-          )}
-        </div>
+            )
+          }
+        />
 
-        {/* ALWAYS VISIBLE: URL FILTER */}
-        <div>
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-medium text-gray-300 flex items-center gap-2">
-              <Filter className="w-4 h-4 text-gray-500" /> URL Filter
-            </span>
-          </div>
-          <div className="flex gap-2">
-            <select
-              value={config.urlFilter.type}
-              onChange={(e) =>
-                setConfig({
-                  ...config,
-                  urlFilter: { ...config.urlFilter, type: e.target.value },
-                })
-              }
-              disabled={isLocked}
-              className="h-9 bg-gray-950 border border-gray-700 rounded-lg px-3 text-sm text-white focus:outline-none focus:border-indigo-500 transition-colors"
-            >
-              <option value="include">Include</option>
-              <option value="exclude">Exclude</option>
-            </select>
-            <input
-              type="text"
-              placeholder="doc/, blog/, *.pdf"
-              value={config.urlFilter.pattern}
-              onChange={(e) =>
-                setConfig({
-                  ...config,
-                  urlFilter: { ...config.urlFilter, pattern: e.target.value },
-                })
-              }
-              disabled={isLocked}
-              className="flex-1 h-9 bg-gray-900 border border-gray-700 rounded-lg px-3 text-sm text-white focus:outline-none focus:border-indigo-500 placeholder:text-gray-600 transition-colors"
-            />
-          </div>
-        </div>
+        {/* URL FILTER */}
+        <ConfigItem
+          icon={Filter}
+          title="URL Filter"
+          description="Restrict crawling to specific paths or file types using glob patterns."
+          enabled={true}
+          hideToggle={true}
+          onToggle={() => {}}
+          disabled={isLocked}
+          control={
+            <div className="flex flex-col md:flex-row gap-2">
+              {/* Custom Select Box */}
+              <div className="relative w-full md:w-1/3">
+                <select
+                  value={config.urlFilter.type}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      urlFilter: { ...config.urlFilter, type: e.target.value },
+                    })
+                  }
+                  disabled={isLocked}
+                  className="appearance-none w-full h-9 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-lg pl-3 pr-10 text-sm text-gray-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-colors"
+                >
+                  <option value="include">Include</option>
+                  <option value="exclude">Exclude</option>
+                </select>
+                <div className="absolute inset-y-0 right-0 flex items-center px-2 pointer-events-none border-l border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800 rounded-r-lg">
+                  <ChevronDown className="w-4 h-4 text-gray-500 dark:text-gray-400" />
+                </div>
+              </div>
+
+              <input
+                type="text"
+                placeholder="doc/, blog/, *.pdf"
+                value={config.urlFilter.pattern}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    urlFilter: { ...config.urlFilter, pattern: e.target.value },
+                  })
+                }
+                disabled={isLocked}
+                className="w-full md:flex-1 h-9 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-lg px-3 text-sm text-gray-900 dark:text-white focus:outline-none focus:border-indigo-500 placeholder:text-gray-400 dark:placeholder:text-gray-600 transition-colors"
+              />
+            </div>
+          }
+        />
 
         {/* ADVANCED TOGGLE */}
         <button
           onClick={() => setShowAdvanced(!showAdvanced)}
-          className="flex items-center gap-2 text-xs font-semibold text-gray-500 hover:text-gray-300 transition-colors w-full pt-2"
+          className="flex items-center gap-2 text-xs font-semibold text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 transition-colors w-full py-4 border-b border-gray-200/50 dark:border-gray-800/50"
         >
           {showAdvanced ? (
             <ChevronDown className="w-3 h-3" />
@@ -1158,190 +1672,197 @@ const ConfigPanel = ({ config, setConfig, isLocked, onShowSpec }) => {
 
         {/* ADVANCED SECTION */}
         {showAdvanced && (
-          <div className="space-y-5 pt-2 border-t border-gray-800/50 animate-in fade-in slide-in-from-top-2 duration-200">
-            {/* 1. Max Output Size */}
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-medium text-gray-400">
-                  Max Output Size (KB)
-                </span>
-                <button
-                  onClick={() =>
-                    !isLocked &&
-                    setConfig({
-                      ...config,
-                      sizeLimit: {
-                        ...config.sizeLimit,
-                        enabled: !config.sizeLimit.enabled,
-                      },
-                    })
-                  }
-                  className={`w-7 h-4 flex items-center rounded-full px-0.5 transition-colors ${config.sizeLimit.enabled ? "bg-indigo-600" : "bg-gray-700"}`}
-                  disabled={isLocked}
-                >
-                  <div
-                    className={`w-3 h-3 rounded-full bg-white transition-transform ${config.sizeLimit.enabled ? "translate-x-3" : "translate-x-0"}`}
-                  />
-                </button>
-              </div>
-              {config.sizeLimit.enabled && (
-                <div className="flex items-center gap-2">
+          <div className="animate-in fade-in slide-in-from-top-2 duration-200">
+            {/* MAX OUTPUT SIZE */}
+            <ConfigItem
+              icon={HardDrive}
+              title="Max Output Size"
+              description="Truncate the final Markdown output if it exceeds this limit in KB."
+              enabled={config.sizeLimit.enabled}
+              disabled={isLocked}
+              onToggle={() =>
+                !isLocked &&
+                setConfig({
+                  ...config,
+                  sizeLimit: {
+                    ...config.sizeLimit,
+                    enabled: !config.sizeLimit.enabled,
+                  },
+                })
+              }
+              control={
+                config.sizeLimit.enabled && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min="100"
+                      value={config.sizeLimit.value}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          sizeLimit: {
+                            ...config.sizeLimit,
+                            value: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full h-9 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-lg px-3 text-sm text-gray-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-colors"
+                      disabled={isLocked}
+                    />
+                    <span className="text-xs text-gray-500 font-medium">
+                      KB
+                    </span>
+                  </div>
+                )
+              }
+            />
+
+            {/* LINKS PER PAGE */}
+            <ConfigItem
+              icon={LinkIcon}
+              title="Limit Links per Page"
+              description="Cap the number of new hyperlinks extracted from a single page."
+              enabled={config.linksPerPage.enabled}
+              disabled={isLocked}
+              onToggle={() =>
+                !isLocked &&
+                setConfig({
+                  ...config,
+                  linksPerPage: {
+                    ...config.linksPerPage,
+                    enabled: !config.linksPerPage.enabled,
+                  },
+                })
+              }
+              control={
+                config.linksPerPage.enabled && (
                   <input
                     type="number"
-                    min="100"
-                    value={config.sizeLimit.value}
+                    min="1"
+                    value={config.linksPerPage.value}
                     onChange={(e) =>
                       setConfig({
                         ...config,
-                        sizeLimit: {
-                          ...config.sizeLimit,
+                        linksPerPage: {
+                          ...config.linksPerPage,
                           value: Number(e.target.value),
                         },
                       })
                     }
-                    className="w-full h-9 bg-gray-950 border border-gray-700 rounded-lg px-3 text-sm text-white focus:outline-none focus:border-indigo-500 transition-colors"
+                    className="w-full h-9 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-lg px-3 text-sm text-gray-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-colors"
                     disabled={isLocked}
                   />
-                  <HardDrive className="w-4 h-4 text-gray-500" />
-                </div>
-              )}
-            </div>
+                )
+              }
+            />
 
-            {/* 2. Limit Links per Page */}
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-medium text-gray-400">
-                  Limit Links per Page
-                </span>
-                <button
-                  onClick={() =>
-                    !isLocked &&
-                    setConfig({
-                      ...config,
-                      linksPerPage: {
-                        ...config.linksPerPage,
-                        enabled: !config.linksPerPage.enabled,
-                      },
-                    })
-                  }
-                  className={`w-7 h-4 flex items-center rounded-full px-0.5 transition-colors ${config.linksPerPage.enabled ? "bg-indigo-600" : "bg-gray-700"}`}
-                  disabled={isLocked}
-                >
-                  <div
-                    className={`w-3 h-3 rounded-full bg-white transition-transform ${config.linksPerPage.enabled ? "translate-x-3" : "translate-x-0"}`}
-                  />
-                </button>
-              </div>
-              {config.linksPerPage.enabled && (
-                <input
-                  type="number"
-                  min="1"
-                  value={config.linksPerPage.value}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      linksPerPage: {
-                        ...config.linksPerPage,
-                        value: Number(e.target.value),
-                      },
-                    })
-                  }
-                  className="w-full h-9 bg-gray-950 border border-gray-700 rounded-lg px-3 text-sm text-white focus:outline-none focus:border-indigo-500 transition-colors"
+            {/* DISABLE STRICT TLS VERIFICATION */}
+            <ConfigItem
+              icon={ShieldAlert}
+              title="Disable Strict TLS Verification"
+              description="Allows scraping sites with untrusted or incomplete SSL certificate chains."
+              enabled={!config.strictTLS}
+              disabled={isLocked}
+              onToggle={() =>
+                !isLocked &&
+                setConfig({
+                  ...config,
+                  strictTLS: !config.strictTLS,
+                })
+              }
+            />
+
+            {/* CRAWL DEPTH */}
+            <ConfigItem
+              icon={Layers}
+              title="Crawl Depth"
+              description="How many levels deep from the root URL to traverse."
+              enabled={true}
+              hideToggle={true}
+              onToggle={() => {}}
+              disabled={isLocked}
+              control={
+                <SegmentedControl
+                  value={config.depth}
+                  options={[
+                    { label: "1", value: 1 },
+                    { label: "2", value: 2 },
+                    { label: "3", value: 3 },
+                    { label: "4", value: 4 },
+                    { label: "5", value: 5 },
+                  ]}
+                  onChange={(val) => setConfig({ ...config, depth: val })}
                   disabled={isLocked}
                 />
-              )}
-            </div>
+              }
+            />
 
-            {/* 3. Crawl Depth - Segmented Control */}
-            <div>
-              <div className="flex justify-between text-sm mb-1.5">
-                <span className="text-gray-400 font-medium flex items-center gap-2">
-                  <Layers className="w-3 h-3" /> Crawl Depth
-                </span>
-              </div>
-              <SegmentedControl
-                value={config.depth}
-                options={[
-                  { label: "1", value: 1 },
-                  { label: "2", value: 2 },
-                  { label: "3", value: 3 },
-                  { label: "4", value: 4 },
-                  { label: "5", value: 5 },
-                ]}
-                onChange={(val) => setConfig({ ...config, depth: val })}
-                disabled={isLocked}
-              />
-            </div>
-
-            {/* 4. Dynamic Content Wait - Segmented Control */}
-            <div>
-              <div className="flex justify-between text-sm mb-1.5">
-                <span className="text-gray-400 font-medium flex items-center gap-2">
-                  <Clock className="w-3 h-3" /> Dynamic Wait
-                </span>
-              </div>
-              <SegmentedControl
-                value={config.waitDuration}
-                options={[
-                  { label: "0s", value: 0 },
-                  { label: "2s", value: 2 },
-                  { label: "3s", value: 3 },
-                  { label: "5s", value: 5 },
-                ]}
-                onChange={(val) => setConfig({ ...config, waitDuration: val })}
-                disabled={isLocked}
-              />
-            </div>
-
-            {/* 5. Include API Text Content */}
-            <div className="flex items-center justify-between py-2 border-t border-gray-800/50">
-              <span className="text-sm font-medium text-gray-400">
-                Include API Text Content
-              </span>
-              <button
-                onClick={() =>
-                  !isLocked &&
-                  setConfig({
-                    ...config,
-                    includeApiContent: !config.includeApiContent,
-                  })
-                }
-                className={`w-7 h-4 flex items-center rounded-full px-0.5 transition-colors ${config.includeApiContent ? "bg-indigo-600" : "bg-gray-700"}`}
-              >
-                <div
-                  className={`w-3 h-3 rounded-full bg-white transition-transform ${config.includeApiContent ? "translate-x-3" : "translate-x-0"}`}
-                />
-              </button>
-            </div>
-
-            {/* 6. Custom Proxy */}
-            <div className="space-y-3 py-2 border-t border-gray-800/50">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-medium text-gray-400">
-                  Custom Proxy Server
-                </span>
-                <button
-                  onClick={() =>
-                    !isLocked &&
-                    setConfig({
-                      ...config,
-                      proxy: {
-                        ...config.proxy,
-                        useCustom: !config.proxy.useCustom,
-                      },
-                    })
+            {/* DYNAMIC WAIT */}
+            <ConfigItem
+              icon={Clock}
+              title="Dynamic Wait"
+              description="Grace period for JavaScript execution before snapshotting the DOM."
+              enabled={true}
+              hideToggle={true}
+              onToggle={() => {}}
+              disabled={isLocked}
+              control={
+                <SegmentedControl
+                  value={config.waitDuration}
+                  options={[
+                    { label: "0s", value: 0 },
+                    { label: "2s", value: 2 },
+                    { label: "5s", value: 5 },
+                    { label: "8s", value: 8 },
+                    { label: "10s", value: 10 },
+                  ]}
+                  onChange={(val) =>
+                    setConfig({ ...config, waitDuration: val })
                   }
-                  className={`w-7 h-4 flex items-center rounded-full px-0.5 transition-colors ${config.proxy.useCustom ? "bg-indigo-600" : "bg-gray-700"}`}
-                >
-                  <div
-                    className={`w-3 h-3 rounded-full bg-white transition-transform ${config.proxy.useCustom ? "translate-x-3" : "translate-x-0"}`}
-                  />
-                </button>
-              </div>
-              {config.proxy.useCustom && (
-                <div className="space-y-1.5">
+                  disabled={isLocked}
+                />
+              }
+            />
+
+            {/* INCLUDE API CONTENT */}
+            <ConfigItem
+              icon={Code2}
+              title="Include API Content"
+              description="Attempt to parse and include raw text from JSON/XML endpoints."
+              enabled={config.includeApiContent}
+              disabled={isLocked}
+              onToggle={() =>
+                !isLocked &&
+                setConfig({
+                  ...config,
+                  includeApiContent: !config.includeApiContent,
+                })
+              }
+              control={null} // No extra control needed
+            />
+
+            {/* CUSTOM PROXY */}
+            <ConfigItem
+              icon={Server}
+              title="Custom Proxy Server"
+              description="Use your own proxy to bypass CORS and headers."
+              enabled={config.proxy.useCustom}
+              disabled={isLocked}
+              onToggle={() =>
+                !isLocked &&
+                setConfig({
+                  ...config,
+                  proxy: {
+                    ...config.proxy,
+                    useCustom: !config.proxy.useCustom,
+                  },
+                })
+              }
+              control={
+                config.proxy.useCustom && (
                   <input
                     type="url"
+                    pattern="https?://.*"
                     value={config.proxy.url}
                     onChange={(e) =>
                       setConfig({
@@ -1407,6 +1928,7 @@ export default function WebIngest() {
     depth: 5,
     waitDuration: 2,
     includeApiContent: false,
+    strictTLS: true,
 
     // Limits default to DISABLED (Infinity)
     pageLimit: { enabled: false, value: 50 },

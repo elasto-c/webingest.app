@@ -2,7 +2,7 @@ import { serve } from "bun";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Cache-Control",
 };
 
@@ -19,6 +19,8 @@ const server = serve({
     // 2. Proxy Endpoint
     if (url.pathname === "/api/proxy") {
       const targetUrl = url.searchParams.get("url");
+
+      const strictTLS = url.searchParams.get("strictTLS") === "true";
 
       if (!targetUrl) {
         return new Response("Missing 'url' query parameter", {
@@ -40,6 +42,9 @@ const server = serve({
               "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.5",
           },
+          tls: {
+              rejectUnauthorized: strictTLS, // Dynamically set based on strictTLS query param
+            },
           redirect: "follow",
         });
 
