@@ -1391,62 +1391,6 @@ const Toast = ({ message, onClose }) => (
   </div>
 );
 
-const SpecificationModal = ({ onClose }) => (
-  <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-    <div className="bg-gray-900 border border-gray-800 rounded-xl max-w-4xl w-full h-[80vh] flex flex-col shadow-2xl relative">
-      <div className="flex items-center justify-between p-4 border-b border-gray-800 bg-gray-900 z-10 rounded-t-xl">
-        <h2 className="text-lg font-bold text-white flex items-center gap-2">
-          <Server className="w-5 h-5 text-indigo-500" /> Proxy Server
-          Specification
-        </h2>
-        <button
-          onClick={onClose}
-          className="text-gray-500 hover:text-white transition-colors"
-        >
-          <X className="w-5 h-5" />
-        </button>
-      </div>
-      <div className="flex-1 overflow-y-auto p-6 scrollbar-thin scrollbar-thumb-gray-800">
-        <div dangerouslySetInnerHTML={{ __html: SPEC_HTML }} />
-      </div>
-    </div>
-  </div>
-);
-
-const ExplainerModal = ({ onClose }) => (
-  <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-    <div className="bg-gray-900 border border-gray-800 rounded-xl max-w-lg w-full p-6 shadow-2xl relative">
-      <button
-        onClick={onClose}
-        className="absolute top-4 right-4 text-gray-500 hover:text-white"
-      >
-        <X className="w-5 h-5" />
-      </button>
-      <h2 className="text-xl font-bold text-white mb-4 flex items-center gap-2">
-        <Database className="w-5 h-5 text-indigo-500" /> How Webingest Works
-      </h2>
-      <div className="space-y-4 text-gray-300 text-sm leading-relaxed">
-        <p>
-          <strong className="text-white">1. Proxy Fetch:</strong> Raw HTML
-          request via lightweight proxy to bypass CORS.
-        </p>
-        <p>
-          <strong className="text-white">2. Local Sandbox:</strong> HTML
-          injected into secure, invisible iframe in your browser.
-        </p>
-        <p>
-          <strong className="text-white">3. Client-Side Rehydration:</strong>{" "}
-          Browser executes JS (React/Vue/etc) to render content.
-        </p>
-        <p>
-          <strong className="text-white">4. IntelliSense:</strong> Intelligent
-          detection of APIs vs Pages.
-        </p>
-      </div>
-    </div>
-  </div>
-);
-
 const OutputFragment = ({ title, content, onCopy, onDownload }) => (
   <div className="flex flex-col border border-gray-800 rounded-lg overflow-hidden bg-gray-950 mb-4 shadow-sm">
     <div className="flex items-center justify-between px-4 py-2 bg-gray-900 border-b border-gray-800">
@@ -1872,17 +1816,23 @@ const ConfigPanel = ({ config, setConfig, isLocked }) => {
                     }
                     placeholder="http://my-proxy.com/api"
                     disabled={isLocked}
-                    className="w-full h-9 bg-gray-950 border border-gray-700 rounded-lg px-3 text-sm text-white focus:outline-none focus:border-indigo-500 transition-colors"
+                    className="w-full h-9 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-lg px-3 text-sm text-gray-900 dark:text-white focus:outline-none focus:border-indigo-500 invalid:border-red-500 focus:invalid:border-red-500 transition-colors"
                   />
-                  <button
-                    onClick={onShowSpec}
-                    className="text-[11px] text-indigo-400 hover:text-indigo-300 underline transition-colors"
+                )
+              }
+              footerAction={
+                config.proxy.useCustom && (
+                  <a
+                    href="webIngest_compatible_proxy_server_spec.md.html"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 dark:hover:text-indigo-300 underline transition-colors"
                   >
                     View Server Specification
-                  </button>
-                </div>
-              )}
-            </div>
+                  </a>
+                )
+              }
+            />
           </div>
         )}
       </div>
