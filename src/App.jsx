@@ -23,196 +23,235 @@ import {
   Link as LinkIcon,
   FileDigit,
   ListFilter,
-  CheckCircle, // Added CheckCircle for Toast
+  CheckCircle,
+  Github,
+  Moon,
+  Sun,
+  Menu,
+  ShieldAlert,
 } from "lucide-react";
+
+// --- UNIFIED PIPELINE DEPENDENCIES ---
 import { unified } from "unified";
 import rehypeParse from "rehype-parse";
 import rehypeRemark from "rehype-remark";
 import remarkGfm from "remark-gfm";
 import remarkStringify from "remark-stringify";
+import { visit } from "unist-util-visit";
+import { toString } from "hast-util-to-string";
 
 /* ==================================================================================
- * CONSTANTS & SPECIFICATION
+ * UNIFIED PIPELINE UTILITIES (SPEC v2.0)
+ * ================================================================================== */
+
+/**
+ * PLUGIN: Phase 1 - Sanitization & Filtering
+ * Removes structural/technical noise and comments before transformation.
+ */
+const rehypeSanitize = () => (tree) => {
+  const STRIP_TAGS = [
+    "script",
+    "style",
+    "noscript",
+    "template",
+    "link",
+    "meta", // Technical
+    "nav",
+    "footer",
+    "header",
+    "aside", // Structural
+  ];
+
+  visit(tree, ["comment", "element"], (node, index, parent) => {
+    // Strip Comments
+    if (node.type === "comment") {
+      parent.children.splice(index, 1);
+      return [visit.SKIP, index];
+    }
+
+    // Strip Tags & Invisible Content
+    if (node.type === "element") {
+      const isStrippedTag = STRIP_TAGS.includes(node.tagName);
+
+      if (isStrippedTag) {
+        parent.children.splice(index, 1);
+        return [visit.SKIP, index];
+      }
+    }
+  });
+};
+
+/**
+ * HANDLER: Phase 2 - Unified Media Strategy
+ * Flattens complex media into [non-text-content] syntax.
+ */
+const createNonTextHandler = (baseUrl) => {
+  return (state, node) => {
+    const type = node.tagName;
+    const props = node.properties || {};
+    let src = props.src || props.data;
+    let alt = props.alt || props["aria-label"] || props.title;
+    let fallback = null;
+    let meta = {};
+
+    // --- 1. Resolution & Lazy Loading Logic ---
+    if (!src || (src.startsWith("data:") && src.length < 100)) {
+      // Promote lazy-loaded attributes
+      src = props.dataSrc || props.dataOriginal || props.dataLazy || src;
+    }
+
+    // Resolve relative URLs
+    if (src && !src.startsWith("data:")) {
+      try {
+        src = new URL(src, baseUrl).href;
+      } catch (e) {
+        /* ignore invalid urls */
+      }
+    }
+
+    // --- 2. Tag-Specific Extraction Strategies ---
+
+    // A. Rich Media (Video/Audio)
+    if (type === "video" || type === "audio") {
+      // Try to find <source> child if src is missing
+      if (!src && node.children) {
+        const sourceNode = node.children.find((c) => c.tagName === "source");
+        if (sourceNode && sourceNode.properties.src) {
+          src = new URL(sourceNode.properties.src, baseUrl).href;
+        }
+      }
+
+      // Playback Props
+      ["controls", "autoplay", "loop", "muted"].forEach((key) => {
+        if (props[key]) meta[key] = "true";
+      });
+
+      // Poster
+      if (props.poster) meta.poster = new URL(props.poster, baseUrl).href;
+
+      // Transcript (Track)
+      const trackNode = node.children?.find(
+        (c) => c.tagName === "track" && c.properties.kind === "subtitles",
+      );
+      if (trackNode && trackNode.properties.src) {
+        meta.transcript = new URL(trackNode.properties.src, baseUrl).href;
+      }
+    }
+
+    // B. Embeds (Iframe/Object) & SVG & Canvas
+    if (["iframe", "object", "embed", "svg", "canvas"].includes(type)) {
+      // Fallback text extraction
+      fallback = props.title || toString(node).trim();
+    }
+
+    // C. SVG Specifics
+    if (type === "svg") {
+      if (props.role) meta.role = props.role;
+    }
+
+    // --- 3. Truncation Constraints (Spec 3.3) ---
+    if (src && src.startsWith("data:")) {
+      const parts = src.split(",");
+      // "truncate the data part to 8 characters"
+      if (parts[1]) {
+        src = `${parts[0]},${parts[1].substring(0, 8)}...`;
+      }
+    }
+
+    if (alt && alt.length > 360) {
+      alt = alt.substring(0, 360) + "...";
+    }
+
+    // --- 4. Ghost Content Check (Spec 3.3) ---
+    // If no src, no alt, and no fallback, discard.
+    if (!src && !alt && !fallback) {
+      return undefined;
+    }
+
+    // --- 5. Construct Attributes String ---
+    const attrs = [];
+    if (src) attrs.push(`src="${src}"`);
+    if (alt) attrs.push(`alt="${alt.replace(/"/g, "&quot;")}"`);
+    if (fallback) attrs.push(`fallback="${fallback.replace(/"/g, "&quot;")}"`);
+
+    // Flatten Meta & remaining data attributes
+    Object.keys(props).forEach((key) => {
+      if (key.startsWith("data-")) meta[key] = props[key];
+    });
+
+    if (Object.keys(meta).length > 0) {
+      attrs.push(`meta='${JSON.stringify(meta)}'`);
+    }
+
+    // --- 6. Return Markdown Text Node ---
+    const token = `\n[non-text-content type="${type}" ${attrs.join(" ")}]\n`;
+    return { type: "text", value: token };
+  };
+};
+
+/**
+ * Custom Unified HTML-to-Markdown Pipeline
+ * Unified.js (Rehype -> Remark)
+ */
+async function htmlToMarkdown(htmlString, baseUrl) {
+  if (!htmlString || typeof htmlString !== "string") return "";
+
+  try {
+    const nonTextHandler = createNonTextHandler(baseUrl);
+
+    const file = await unified()
+      // 1. Parse (HTML -> HAST)
+      .use(rehypeParse, { fragment: true })
+
+      // 2. Sanitize (HAST -> HAST)
+      .use(rehypeSanitize)
+
+      // 3. Transform (HAST -> MDAST)
+      .use(rehypeRemark, {
+        handlers: {
+          // Map all media types to our Unified Media Strategy
+          // img: nonTextHandler,
+          video: nonTextHandler,
+          audio: nonTextHandler,
+          iframe: nonTextHandler,
+          embed: nonTextHandler,
+          object: nonTextHandler,
+          svg: nonTextHandler,
+          canvas: nonTextHandler,
+          // Unwrap picture tags to process internal img
+          picture: (h, node) => {
+            return h.all(node);
+          },
+        },
+        newlines: true,
+      })
+
+      // 4. Formatting (MDAST -> String)
+      // GFM Support (Tables, etc)
+      .use(remarkGfm, { tableCellPadding: true, tablePipeAlign: true })
+      // Strict Layout Rules
+      .use(remarkStringify, {
+        bullet: "-",
+        fence: "`",
+        fences: true,
+        listItemIndent: "one",
+        rule: "-",
+        emphasis: "_", // Italics as _text_
+      })
+      .process(htmlString);
+
+    return String(file).trim();
+  } catch (e) {
+    console.error("Unified Pipeline Error:", e);
+    return "_Error processing content via Unified Pipeline_";
+  }
+}
+
+/* ==================================================================================
+ * CONSTANTS & UTILITIES
  * ================================================================================== */
 
 const DEFAULT_PROXY = "http://localhost:3000/api/proxy";
-
-const SPEC_HTML = `
-<div class="space-y-4">
-  <h1 class="text-2xl font-bold text-white mb-4">Technical Specification: WebIngest Compatible Proxy</h1>
-
-  <div class="bg-gray-800/50 rounded-lg p-4 border border-gray-700">
-    <h2 class="text-lg font-semibold text-white mb-2">1. Overview</h2>
-    <p><strong>Document Status:</strong> Stable &nbsp;|&nbsp; <strong>Version:</strong> v1.0.0 &nbsp;|&nbsp; <strong>Last Updated:</strong> 2024-05-22</p>
-
-    <h3 class="text-md font-medium text-gray-200 mt-3">1.1 Purpose</h3>
-    <p>This document defines the interface, behavioral logic, and security requirements for implementing a custom proxy server compatible with the WebIngest client. The proxy functions as a middleware layer responsible for fetching external web resources, sanitizing restrictive headers, and normalizing HTML content to ensure successful execution within the WebIngest client-side sandbox.</p>
-
-    <h3 class="text-md font-medium text-gray-200 mt-3">1.2 Architecture Context</h3>
-    <p>In the WebIngest "Client-Side Iframe Rehydration" architecture, the proxy serves as the raw transport mechanism. Its specific role is to:</p>
-    <ol class="list-decimal pl-5 mt-2 space-y-1">
-      <li><strong>Bridge:</strong> Bypass Browser CORS restrictions by fetching content server-side.</li>
-      <li><strong>Sanitize:</strong> Strip upstream security headers (CSP, X-Frame-Options) that prohibit iframe embedding.</li>
-      <li><strong>Normalize:</strong> Inject <code>&lt;base&gt;</code> tags to ensure relative assets resolve correctly when rendered in a srcdoc context.</li>
-    </ol>
-  </div>
-
-  <h2 class="text-xl font-semibold text-white mt-6">2. API Interface Contract</h2>
-
-  <h3 class="text-md font-medium text-indigo-300">2.1 Endpoint Definition</h3>
-  <ul class="list-disc pl-5">
-    <li><strong>Method:</strong> GET</li>
-    <li><strong>Path:</strong> Configurable (Default: <code>/api/proxy</code>)</li>
-  </ul>
-
-  <h3 class="text-md font-medium text-indigo-300 mt-4">2.2 Request Parameters</h3>
-  <div class="overflow-x-auto">
-    <table class="min-w-full text-left text-xs">
-      <thead class="bg-gray-800 text-gray-300">
-        <tr>
-          <th class="p-2">Parameter</th>
-          <th class="p-2">Type</th>
-          <th class="p-2">Required</th>
-          <th class="p-2">Description</th>
-          <th class="p-2">Example</th>
-        </tr>
-      </thead>
-      <tbody class="divide-y divide-gray-700">
-        <tr>
-          <td class="p-2 font-mono">url</td>
-          <td class="p-2">string</td>
-          <td class="p-2 font-bold text-green-400">Yes</td>
-          <td class="p-2">The target URL to fetch. Must be a valid, encoded URI.</td>
-          <td class="p-2 font-mono">https%3A%2F%2Fexample.com</td>
-        </tr>
-      </tbody>
-    </table>
-  </div>
-
-  <h3 class="text-md font-medium text-indigo-300 mt-4">2.3 Response Headers (CORS)</h3>
-  <p>The proxy <strong>MUST</strong> include the following headers in its response to the WebIngest client:</p>
-  <pre class="bg-black p-3 rounded border border-gray-700 text-xs text-gray-300">
-Access-Control-Allow-Origin: *
-Access-Control-Allow-Methods: GET, OPTIONS
-Access-Control-Allow-Headers: Content-Type</pre>
-
-  <h3 class="text-md font-medium text-indigo-300 mt-4">2.4 Response Body</h3>
-  <ul class="list-disc pl-5 text-sm">
-    <li><strong>Status Code:</strong> 200 OK (on success)</li>
-    <li><strong>Content-Type:</strong> Matches the upstream target (e.g., text/html, application/json).</li>
-    <li><strong>Body:</strong> The fetched content string, modified according to Section 3.</li>
-  </ul>
-
-  <h2 class="text-xl font-semibold text-white mt-6">3. Transformation & Logic Requirements</h2>
-
-  <h3 class="text-md font-medium text-indigo-300">3.1 Network Layer (The Fetch)</h3>
-  <ul class="list-disc pl-5 text-sm">
-    <li><strong>Redirects:</strong> MUST follow HTTP redirects (up to 5 hops recommended).</li>
-    <li><strong>Timeout:</strong> Recommended 15 seconds.</li>
-    <li><strong>User-Agent:</strong> Should utilize a standard browser User-Agent string to minimize bot detection.</li>
-  </ul>
-
-  <h3 class="text-md font-medium text-indigo-300 mt-4">3.2 HTML Normalization (Critical)</h3>
-  <p>To ensure relative links function within the client's <code>about:srcdoc</code> iframe context, the proxy <strong>MUST</strong> inject a <code>&lt;base&gt;</code> tag.</p>
-  <div class="bg-indigo-900/20 p-3 rounded border-l-2 border-indigo-500 text-sm">
-    <strong>Logic:</strong>
-    <ol class="list-decimal pl-5 mt-1">
-      <li>Determine the <strong>Final Effective URL</strong> (after redirects).</li>
-      <li>Construct: <code>&lt;base href="{Final Effective URL}"&gt;</code>.</li>
-      <li>Inject immediately after the opening <code>&lt;head&gt;</code> tag.</li>
-      <li><em>Fallback:</em> If no head exists, prepend to body.</li>
-    </ol>
-  </div>
-
-  <h3 class="text-md font-medium text-indigo-300 mt-4">3.3 Security Sanitization (The Firewall)</h3>
-  <p>The proxy acts as a "Man-in-the-Middle" to strip headers that block rendering.</p>
-  <table class="min-w-full text-left text-xs mt-2 border border-gray-700">
-    <thead class="bg-gray-800">
-      <tr>
-        <th class="p-2">Header Name</th>
-        <th class="p-2">Action</th>
-        <th class="p-2">Reason</th>
-      </tr>
-    </thead>
-    <tbody class="divide-y divide-gray-700">
-      <tr><td class="p-2 font-mono">Content-Security-Policy</td><td class="p-2 text-red-400">Strip</td><td class="p-2">Prevents blocking inline scripts/styles.</td></tr>
-      <tr><td class="p-2 font-mono">X-Frame-Options</td><td class="p-2 text-red-400">Strip</td><td class="p-2">Allows rendering in iframe.</td></tr>
-      <tr><td class="p-2 font-mono">Frame-Options</td><td class="p-2 text-red-400">Strip</td><td class="p-2">Legacy support.</td></tr>
-    </tbody>
-  </table>
-
-  <h2 class="text-xl font-semibold text-white mt-6">4. Error Handling Standards</h2>
-  <div class="grid grid-cols-2 gap-2 text-xs font-mono">
-    <div class="bg-gray-800 p-2 rounded">Missing URL -> 400 Bad Request</div>
-    <div class="bg-gray-800 p-2 rounded">DNS Failure -> 502 Bad Gateway</div>
-    <div class="bg-gray-800 p-2 rounded">Timeout -> 504 Gateway Timeout</div>
-    <div class="bg-gray-800 p-2 rounded">SSRF Block -> 403 Forbidden</div>
-  </div>
-
-  <h2 class="text-xl font-semibold text-white mt-6">5. Security Constraints (SSRF Protection)</h2>
-  <p class="text-sm">Implementers <strong>MUST</strong> validate the url parameter to prevent Server-Side Request Forgery.</p>
-  <ul class="list-disc pl-5 text-sm mt-2 text-red-300">
-    <li><strong>Block:</strong> Localhost (127.0.0.1, ::1)</li>
-    <li><strong>Block:</strong> Private Networks (192.168.x.x, 10.x.x.x, 172.16.x.x - 172.31.x.x)</li>
-    <li><strong>Block:</strong> Cloud Metadata (169.254.169.254)</li>
-  </ul>
-
-  <h2 class="text-xl font-semibold text-white mt-6">6. Implementation Reference (Node.js)</h2>
-  <pre class="bg-black p-4 rounded-lg border border-gray-800 text-xs overflow-x-auto text-gray-300">
-const express = require('express');
-const fetch = require('node-fetch');
-const app = express();
-
-app.get('/api/proxy', async (req, res) => {
- const targetUrl = req.query.url;
-
- // 1. CORS Headers
- res.set('Access-Control-Allow-Origin', '*');
-
- if (!targetUrl) return res.status(400).json({ error: 'Missing url' });
-
- // 2. SSRF Check (Simplified)
- if (targetUrl.includes('localhost') || targetUrl.includes('127.0.0.1')) {
-   return res.status(403).json({ error: 'SSRF Blocked' });
- }
-
- try {
-   const response = await fetch(targetUrl, {
-     headers: { 'User-Agent': 'Mozilla/5.0 (Compatible; WebIngestProxy/1.0)' },
-     redirect: 'follow'
-   });
-
-   // 3. Prepare Content
-   const contentType = response.headers.get('content-type');
-   let body = await response.text();
-
-   // 4. Base Tag Injection
-   if (contentType && contentType.includes('text/html')) {
-     const finalUrl = response.url;
-     const baseTag = \`<base href="\${finalUrl}">\`;
-
-     if (body.includes('<head>')) {
-       body = body.replace('<head>', \`<head>\${baseTag}\`);
-     } else {
-       body = baseTag + body;
-     }
-   }
-
-   // 5. Send Response
-   res.set('Content-Type', contentType);
-   res.send(body);
-
- } catch (err) {
-   res.status(500).json({ error: err.message });
- }
-});</pre>
-</div>
-`;
-
-/* ==================================================================================
- * CORE LOGIC & UTILITIES
- * ================================================================================== */
-
 const generateId = () => Math.random().toString(36).substr(2, 9);
 
 const Utils = {
@@ -406,244 +445,12 @@ const EndpointIntelliSense = {
   },
 };
 
-/**
- * Creates a UnifiedJS (rehype-remark) handler for non-text content.
- * * @param {string} baseUrl - The base URL of the page for resolving relative paths.
- * @returns {function} A handler function compatible with rehype-remark options.handlers
- */
-const createNonTextHandler = (baseUrl) => {
-  // --- Helpers ---
-  const resolve = (url) => {
-    if (!url || typeof url !== "string") return null;
-    try {
-      return new URL(url, baseUrl).href;
-    } catch (e) {
-      return url;
-    }
-  };
-
-  const getInnerText = (node) => {
-    if (!node) return "";
-    if (node.type === "text") return node.value || "";
-    if (node.children && Array.isArray(node.children)) {
-      return node.children.map(getInnerText).join("");
-    }
-    return "";
-  };
-
-  const getMeta = (props) => {
-    if (!props) return null;
-    const dataProps = {};
-    Object.keys(props).forEach((key) => {
-      if (key.startsWith("data")) dataProps[key] = props[key];
-    });
-    return Object.keys(dataProps).length > 0 ? JSON.stringify(dataProps) : null;
-  };
-
-  const getSource = (props) => {
-    if (!props) return null;
-    let src = props.src || props.data || props.currentSrc;
-
-    // Lazy Load Heuristic
-    const isPlaceholder = !src || (src.startsWith("data:") && src.length < 100);
-    if (isPlaceholder) {
-      src =
-        props["data-src"] ||
-        props.dataset?.src ||
-        props["data-original"] ||
-        props.dataset?.original ||
-        props["data-lazy"] ||
-        props.dataset?.lazy ||
-        src;
-    }
-    return resolve(src);
-  };
-
-  const strategies = {
-    media: (node, props) => {
-      let src = getSource(props);
-      // Fallback to <source> children
-      if (!src && node.children) {
-        const sourceNode = node.children.find((c) => c.tagName === "source");
-        if (sourceNode?.properties) src = getSource(sourceNode.properties);
-      }
-
-      let transcript = null;
-      if (node.children) {
-        const track = node.children.find(
-          (c) => c.tagName === "track" && c.properties?.kind === "subtitles",
-        );
-        if (track?.properties?.src) transcript = resolve(track.properties.src);
-      }
-
-      return {
-        src,
-        poster: resolve(props.poster),
-        controls: props.controls ? "true" : "false",
-        autoplay: props.autoplay ? "true" : "false",
-        loop: props.loop ? "true" : "false",
-        muted: props.muted ? "true" : "false",
-        transcript,
-      };
-    },
-    img: (node, props) => ({
-      src: getSource(props),
-      alt: props.alt || props["aria-label"] || props.title,
-    }),
-    embed: (node, props) => ({
-      src: getSource(props),
-      title: props.title,
-      fallback: node.tagName === "object" ? getInnerText(node) : props.title,
-    }),
-    svg: (node, props) => {
-      let title = props.title;
-      if (!title && node.children) {
-        const titleNode = node.children.find((c) => c.tagName === "title");
-        if (titleNode) title = getInnerText(titleNode);
-      }
-      return {
-        src: null,
-        role: props.role,
-        alt: props["aria-label"] || title,
-        fallback: getInnerText(node).trim(),
-      };
-    },
-    canvas: (node, props) => ({
-      alt: props["aria-label"] || props.title || props.alt,
-      fallback: getInnerText(node).trim(),
-    }),
-  };
-
-  return (state, node) => {
-    if (!node) return null;
-
-    let tagName = (node.tagName || "").toLowerCase();
-    let targetNode = node;
-
-    // Handle Picture tag flattening
-    if (tagName === "picture") {
-      const imgChild = node.children?.find((c) => c.tagName === "img");
-      if (imgChild) {
-        targetNode = imgChild;
-        tagName = "img";
-      } else {
-        return null;
-      }
-    }
-
-    const props = targetNode.properties || {};
-    let attributes = {};
-
-    // Routing Logic
-    if (tagName === "img") attributes = strategies.img(targetNode, props);
-    else if (["video", "audio"].includes(tagName))
-      attributes = strategies.media(targetNode, props);
-    else if (["iframe", "embed", "object"].includes(tagName))
-      attributes = strategies.embed(targetNode, props);
-    else if (tagName === "svg") attributes = strategies.svg(targetNode, props);
-    else if (tagName === "canvas")
-      attributes = strategies.canvas(targetNode, props);
-    else attributes = { src: getSource(props) }; // Generic fallback
-
-    attributes.type = tagName;
-    if (!attributes.meta) attributes.meta = getMeta(props);
-
-    // Clean empty values
-    Object.keys(attributes).forEach((key) => {
-      if (!attributes[key]) delete attributes[key];
-    });
-
-    // Ghost Check
-    const hasIdentity =
-      attributes.src ||
-      attributes.alt ||
-      attributes.fallback ||
-      attributes.title;
-    if (!hasIdentity && tagName !== "svg") return null;
-
-    // Serialize
-    const attrString = Object.entries(attributes)
-      .map(([key, val]) => {
-        // Turncate condition
-        if (key === "src") {
-          if (val && val.startsWith("data:")) {
-            val = val.substring(0, val.indexOf(",") + 9) + "...";
-          } else if (val && val.length > 512) {
-            val = val.substring(0, 512) + "...";
-          }
-        } else if (key === "alt") {
-          let v = (val || "").replace(/"/g, "'");
-          if (val.length > 512) val = v.substring(0, 512) + "...";
-        }
-
-        return `${key}="${String(val).replace(/"/g, "&quot;")}"`;
-      })
-      .join(" ");
-
-    return {
-      type: "html",
-      value: `\n[non-text-content ${attrString}]\n`,
-    };
-  };
-};
-
-/**
- * Converts a sanitized HTML body string into structured, unambiguous Markdown.
- * * Capabilities:
- * - Parses HTML fragments (stripped body).
- * - Handles GFM Tables, Strikethrough, and Tasklists.
- * - flattens complex media (Video, Canvas, Iframe) into [non-text-content] tags.
- * - Enforces specific Markdown formatting rules for consistency.
- * * @param {string} html - The stripped HTML body content.
- * @param {string} baseUrl - The URL of the page (for resolving relative links).
- * @returns {Promise<string>} The processed Markdown string.
- */
-async function htmlToMarkdown(htmlString, baseUrl) {
-  if (!htmlString || typeof htmlString !== "string") return "";
-
-  const nonTextHandler = createNonTextHandler(baseUrl);
-
-  const processor = unified()
-    .use(rehypeParse, { fragment: true, emitParseErrors: false })
-    .use(rehypeRemark, {
-      handlers: {
-        img: nonTextHandler,
-        video: nonTextHandler,
-        audio: nonTextHandler,
-        iframe: nonTextHandler,
-        embed: nonTextHandler,
-        object: nonTextHandler,
-        picture: nonTextHandler,
-        svg: nonTextHandler,
-        canvas: nonTextHandler,
-      },
-      newlines: true,
-    })
-    .use(remarkGfm)
-    .use(remarkStringify, {
-      bullet: "-",
-      incrementListMarker: true,
-      listItemIndent: "one",
-      fence: "`",
-      fences: true,
-      strong: "*",
-      emphasis: "_",
-      rule: "-", // Use hyphens for horizontal rules (---)
-      ruleSpaces: false, // "---" instead of "- - -"
-      tableCellPadding: true,
-      tablePipeAlign: true,
-    });
-
-  const result = await processor.process(htmlString);
-  return String(result).trim();
-}
-
 /* ==================================================================================
  * CUSTOM HOOK: CRAWLER ENGINE
  * ================================================================================== */
 
 const useWebIngestCrawler = () => {
-  const [status, setStatus] = useState("idle"); // idle, crawling, complete, error
+  const [status, setStatus] = useState("idle");
   const [progress, setProgress] = useState(0);
   const [logs, setLogs] = useState([]);
   const [errorMsg, setErrorMsg] = useState("");
