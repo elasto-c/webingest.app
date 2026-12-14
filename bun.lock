@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "webingest_g",
+      "name": "webingest.app",
       "dependencies": {
         "@tailwindcss/postcss": "^4.1.18",
         "hast-util-to-string": "^3.0.1",
