@@ -1376,14 +1376,14 @@ const useWebIngestCrawler = () => {
 
 const Toast = ({ message, onClose }) => (
   <div className="fixed bottom-6 right-6 z-50 animate-in fade-in slide-in-from-bottom-4 duration-300">
-    <div className="bg-gray-800 border border-gray-700 text-gray-100 px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3">
+    <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100 px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3">
       <div className="bg-green-500/20 p-1.5 rounded-full">
-        <CheckCircle className="w-4 h-4 text-green-500" />
+        <CheckCircle className="w-4 h-4 text-green-600 dark:text-green-500" />
       </div>
       <span className="text-sm font-medium">{message}</span>
       <button
         onClick={onClose}
-        className="ml-2 text-gray-500 hover:text-white transition-colors"
+        className="ml-2 text-gray-500 hover:text-gray-900 dark:hover:text-white transition-colors"
       >
         <X className="w-3.5 h-3.5" />
       </button>
@@ -1392,30 +1392,30 @@ const Toast = ({ message, onClose }) => (
 );
 
 const OutputFragment = ({ title, content, onCopy, onDownload }) => (
-  <div className="flex flex-col border border-gray-800 rounded-lg overflow-hidden bg-gray-950 mb-4 shadow-sm">
-    <div className="flex items-center justify-between px-4 py-2 bg-gray-900 border-b border-gray-800">
-      <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
+  <div className="flex flex-col border border-gray-200 dark:border-gray-800 rounded-lg overflow-hidden bg-white dark:bg-gray-950 mb-4 shadow-sm">
+    <div className="flex items-center justify-between px-4 py-2 bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800">
+      <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
         {title}
       </span>
       <div className="flex items-center gap-1">
         <button
           onClick={() => onCopy(content)}
           disabled={!content}
-          className="p-1.5 hover:bg-gray-800 rounded text-gray-500 hover:text-white disabled:opacity-30"
+          className="p-1.5 hover:bg-gray-200 dark:hover:bg-gray-800 rounded text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white disabled:opacity-30"
         >
           <Copy className="w-3.5 h-3.5" />
         </button>
         <button
           onClick={() => onDownload(content, title)}
           disabled={!content}
-          className="p-1.5 hover:bg-gray-800 rounded text-gray-500 hover:text-white disabled:opacity-30"
+          className="p-1.5 hover:bg-gray-200 dark:hover:bg-gray-800 rounded text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white disabled:opacity-30"
         >
           <Download className="w-3.5 h-3.5" />
         </button>
       </div>
     </div>
     <textarea
-      className="w-full h-48 bg-gray-950 text-gray-300 font-mono text-sm p-3 resize-y outline-none border-none focus:ring-0"
+      className="w-full h-48 bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-300 font-mono text-sm p-3 resize-y outline-none border-none focus:ring-0"
       value={content}
       readOnly
       spellCheck="false"
@@ -1424,7 +1424,7 @@ const OutputFragment = ({ title, content, onCopy, onDownload }) => (
 );
 
 const SegmentedControl = ({ value, options, onChange, disabled }) => (
-  <div className="flex bg-gray-950 border border-gray-700 rounded-lg p-1 w-full">
+  <div className="flex bg-gray-100 dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-lg p-1 w-full">
     {options.map((option) => (
       <button
         key={option.value}
@@ -1432,8 +1432,8 @@ const SegmentedControl = ({ value, options, onChange, disabled }) => (
         disabled={disabled}
         className={`flex-1 py-1 text-xs font-medium rounded-md transition-all h-7 ${
           value === option.value
-            ? "bg-indigo-600 text-white shadow-sm"
-            : "text-gray-400 hover:text-gray-200 hover:bg-gray-800"
+            ? "bg-white dark:bg-indigo-600 text-indigo-600 dark:text-white shadow-sm ring-1 ring-gray-200 dark:ring-0"
+            : "text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-200 dark:hover:bg-gray-800"
         } ${disabled ? "opacity-50 cursor-not-allowed" : ""}`}
       >
         {option.label}
@@ -1841,17 +1841,19 @@ const ConfigPanel = ({ config, setConfig, isLocked }) => {
 };
 
 const LogTerminal = ({ logs }) => (
-  <div className="bg-black rounded-xl border border-gray-800 p-4 font-mono text-xs h-64 flex flex-col">
-    <div className="flex items-center gap-2 text-gray-500 mb-2 border-b border-gray-800 pb-2">
+  <div className="bg-gray-900 dark:bg-black rounded-xl border border-gray-200 dark:border-gray-800 p-3 md:p-4 font-mono text-xs h-64 flex flex-col shadow-inner">
+    <div className="flex items-center gap-2 text-gray-400 dark:text-gray-500 mb-2 border-b border-gray-700 dark:border-gray-800 pb-2">
       <Terminal className="w-3 h-3" /> <span>System Logs</span>
     </div>
-    <div className="flex-1 overflow-y-auto space-y-1 scrollbar-thin scrollbar-thumb-gray-800">
+    <div className="flex-1 overflow-y-auto space-y-1 scrollbar-thin scrollbar-thumb-gray-700 dark:scrollbar-thumb-gray-800">
       {logs.length === 0 && (
-        <span className="text-gray-700">Ready to start...</span>
+        <span className="text-gray-500 dark:text-gray-700">
+          Ready to start...
+        </span>
       )}
       {logs.map((log) => (
         <div key={log.id} className="flex gap-2">
-          <span className="text-gray-600">[{log.time}]</span>
+          <span className="text-gray-500 dark:text-gray-600">[{log.time}]</span>
           <span
             className={`${log.type === "error" ? "text-red-400" : log.type === "success" ? "text-green-400" : log.type === "warning" ? "text-yellow-400" : "text-gray-300"}`}
           >
@@ -1869,9 +1871,32 @@ const LogTerminal = ({ logs }) => (
 
 export default function WebIngest() {
   const [url, setUrl] = useState("");
-  const [showExplainer, setShowExplainer] = useState(false);
-  const [showSpec, setShowSpec] = useState(false);
-  const [toast, setToast] = useState(null); // Toast state: { message }
+  const [toast, setToast] = useState(null);
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+
+  const [theme, setTheme] = useState(() => {
+    if (typeof localStorage !== "undefined") {
+      return localStorage.getItem("webingest-theme") || "dark";
+    }
+    return "dark";
+  });
+
+  // Theme Logic - Robust implementation
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "dark") {
+      root.classList.add("dark");
+      root.style.colorScheme = "dark";
+    } else {
+      root.classList.remove("dark");
+      root.style.colorScheme = "light";
+    }
+    localStorage.setItem("webingest-theme", theme);
+  }, [theme]);
+
+  const toggleTheme = () => {
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  };
 
   // Configuration State Consolidated
   const [config, setConfig] = useState({
@@ -1914,70 +1939,135 @@ export default function WebIngest() {
   };
 
   return (
-    <div className="min-h-screen bg-gray-950 text-gray-200 font-sans selection:bg-indigo-500/30">
-      {showExplainer && (
-        <ExplainerModal onClose={() => setShowExplainer(false)} />
-      )}
-      {showSpec && <SpecificationModal onClose={() => setShowSpec(false)} />}
+    <div className="min-h-screen flex flex-col bg-gray-50 dark:bg-gray-950 text-gray-900 dark:text-gray-200 font-sans selection:bg-indigo-500/30 transition-colors duration-200">
       {toast && (
         <Toast message={toast.message} onClose={() => setToast(null)} />
       )}
 
-      <header className="border-b border-gray-800 bg-gray-900/50 backdrop-blur sticky top-0 z-20">
+      {/* HEADER */}
+      <header className="border-b border-gray-200 dark:border-gray-800 bg-white/80 dark:bg-gray-900/50 backdrop-blur sticky top-0 z-20">
         <div className="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Database className="w-6 h-6 text-indigo-500" />
-            <span className="font-bold text-lg tracking-tight text-white">
-              WebIngest
+            <Database className="w-6 h-6 text-indigo-600 dark:text-indigo-500" />
+            <span className="font-bold text-lg tracking-tight text-gray-900 dark:text-white">
+              webingest.app
             </span>
           </div>
-          <div className="flex items-center gap-6">
-            <button
-              onClick={() => setShowExplainer(true)}
-              className="text-sm font-medium text-gray-400 hover:text-white transition-colors"
+
+          {/* Desktop Nav */}
+          <div className="hidden md:flex items-center gap-6">
+            <a
+              href="/oneshot.prompt.html"
+              target="_blank"
+              className="text-sm font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition-colors"
             >
-              How Webingest works
+              /oneshot.prompt
+            </a>
+            <a
+              href="https://github.com/elasto-c/webingest.app"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition-colors"
+            >
+              <Github className="w-5 h-5" />
+            </a>
+            <button
+              onClick={toggleTheme}
+              className="text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition-colors"
+              aria-label="Toggle theme"
+            >
+              {theme === "dark" ? (
+                <Sun className="w-5 h-5" />
+              ) : (
+                <Moon className="w-5 h-5" />
+              )}
             </button>
-            <span className="text-sm text-gray-600 font-mono">v3.4.0</span>
           </div>
+
+          {/* Mobile Menu Button */}
+          <button
+            className="md:hidden text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
+            onClick={() => setIsMenuOpen(!isMenuOpen)}
+          >
+            {isMenuOpen ? (
+              <X className="w-6 h-6" />
+            ) : (
+              <Menu className="w-6 h-6" />
+            )}
+          </button>
         </div>
+
+        {/* Mobile Nav Dropdown */}
+        {isMenuOpen && (
+          <div className="md:hidden border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 px-4 py-6 space-y-4 flex flex-col items-center">
+            <a
+              href="/oneshot.prompt"
+              className="block text-sm font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition-colors"
+            >
+              /oneshot.prompt
+            </a>
+            <div className="flex items-center gap-6">
+              <a
+                href="https://github.com/elasto-c/webingest.app"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition-colors"
+              >
+                <Github className="w-5 h-5" />
+              </a>
+              <button
+                onClick={toggleTheme}
+                className="text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition-colors"
+                aria-label="Toggle theme"
+              >
+                {theme === "dark" ? (
+                  <Sun className="w-5 h-5" />
+                ) : (
+                  <Moon className="w-5 h-5" />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
-      <main className="max-w-7xl mx-auto px-4 py-10">
-        <div className="text-center max-w-3xl mx-auto mb-12 space-y-4">
-          <h1 className="text-4xl md:text-5xl font-extrabold tracking-tight text-white">
+      {/* MAIN */}
+      <main className="flex-1 max-w-7xl mx-auto px-2 py-4 md:px-4 md:py-10 w-full">
+        <div className="text-center max-w-3xl mx-auto mb-8 md:mb-12 space-y-4">
+          <h1 className="text-3xl md:text-5xl font-extrabold tracking-tight text-gray-900 dark:text-white">
             Prompt-friendly websites
           </h1>
-          <p className="text-xl text-gray-300 font-semibold max-w-2xl mx-auto">
+          <p className="text-lg md:text-xl text-gray-600 dark:text-gray-300 font-semibold max-w-2xl mx-auto">
             Turn any website into a clean, structured text digest.
           </p>
-          <p className="text-base text-gray-500 font-medium">
+          <p className="text-sm md:text-base text-gray-500 dark:text-gray-500 font-medium">
             Extract readable web content, optimized for LLM ingestion, RAG, and
             offline analysis.
           </p>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* LEFT COLUMN: Controls & Logs */}
           <div className="lg:col-span-4 space-y-6">
-            <div className="bg-gray-900 rounded-xl border border-gray-800 p-5 shadow-xl">
-              <label className="block text-sm font-medium text-gray-400 mb-2">
+            <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-3 md:p-5 shadow-xl">
+              <label className="block text-sm font-medium text-gray-500 dark:text-gray-400 mb-2">
                 Target Website URL
               </label>
               <div className="relative">
-                <Globe className="absolute left-3 top-3 w-5 h-5 text-gray-500" />
+                <Globe className="absolute left-3 top-3 w-5 h-5 text-gray-400 dark:text-gray-500" />
                 <input
                   type="url"
                   placeholder="https://example.com"
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
                   disabled={crawler.status === "crawling"}
-                  className="w-full h-11 bg-gray-950 border border-gray-700 rounded-lg pl-10 pr-3 text-white focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none transition-all placeholder:text-gray-600"
+                  className="w-full h-11 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-lg pl-10 pr-3 text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none transition-all placeholder:text-gray-400 dark:placeholder:text-gray-600"
                 />
               </div>
               {crawler.status === "crawling" ? (
                 <button
                   onClick={crawler.stop}
-                  className="mt-4 w-full flex items-center justify-center gap-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/20 py-2.5 rounded-lg transition-colors font-medium"
+                  className="mt-4 w-full flex items-center justify-center gap-2 bg-red-50 dark:bg-red-500/10 hover:bg-red-100 dark:hover:bg-red-500/20 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-500/20 py-2.5 rounded-lg transition-colors font-medium"
                 >
                   <Loader2 className="w-4 h-4 animate-spin" /> Stop Ingest
                 </button>
@@ -1985,43 +2075,46 @@ export default function WebIngest() {
                 <button
                   onClick={handleStart}
                   disabled={!url}
-                  className={`mt-4 w-full flex items-center justify-center gap-2 py-2.5 rounded-lg transition-all font-medium shadow-lg ${!url ? "bg-gray-800 text-gray-500 cursor-not-allowed" : "bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-500/20 hover:shadow-indigo-500/30"}`}
+                  className={`mt-4 w-full flex items-center justify-center gap-2 py-2.5 rounded-lg transition-all font-medium shadow-lg ${!url ? "bg-gray-100 dark:bg-gray-800 text-gray-400 dark:text-gray-500 cursor-not-allowed" : "bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-500/20 hover:shadow-indigo-500/30"}`}
                 >
                   <Play className="w-4 h-4 fill-current" /> Start Ingest
                 </button>
               )}
             </div>
 
-            <ConfigPanel
-              config={config}
-              setConfig={setConfig}
-              isLocked={crawler.status === "crawling"}
-              onShowSpec={() => setShowSpec(true)}
-            />
+            {crawler.status !== "crawling" && (
+              <ConfigPanel
+                config={config}
+                setConfig={setConfig}
+                isLocked={false}
+              />
+            )}
+
             <LogTerminal logs={crawler.logs} />
           </div>
 
+          {/* RIGHT COLUMN: Output */}
           <div className="lg:col-span-8 flex flex-col h-full min-h-[600px]">
-            <div className="bg-gray-900 rounded-xl border border-gray-800 flex-1 flex flex-col overflow-hidden shadow-2xl">
+            <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 flex-1 flex flex-col overflow-hidden shadow-2xl">
               {/* Responsive Header Architecture */}
-              <div className="flex flex-col gap-3 px-4 py-3 border-b border-gray-800 bg-gray-900">
+              <div className="flex flex-col gap-3 px-3 py-3 md:px-4 border-b border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900">
                 {/* Row 1: Metadata */}
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <FileText className="w-4 h-4 text-gray-400" />
-                    <span className="font-semibold text-sm text-gray-200">
+                    <FileText className="w-4 h-4 text-gray-500 dark:text-gray-400" />
+                    <span className="font-semibold text-sm text-gray-900 dark:text-gray-200">
                       Digest Output
                     </span>
                   </div>
                   <div className="flex items-center gap-3">
                     {crawler.status === "crawling" && (
-                      <span className="flex items-center gap-1.5 text-xs text-indigo-400 animate-pulse font-mono">
+                      <span className="flex items-center gap-1.5 text-xs text-indigo-600 dark:text-indigo-400 animate-pulse font-mono">
                         <Loader2 className="w-3 h-3 animate-spin" />{" "}
                         {crawler.progress}%
                       </span>
                     )}
                     {crawler.status === "complete" && (
-                      <span className="text-xs font-mono text-gray-500 bg-gray-800/50 px-2 py-1 rounded">
+                      <span className="text-xs font-mono text-gray-600 dark:text-gray-500 bg-gray-200 dark:bg-gray-800/50 px-2 py-1 rounded">
                         {Math.round(crawler.outputParts.full.length / 1024)}KB
                       </span>
                     )}
@@ -2042,36 +2135,36 @@ export default function WebIngest() {
                       handleDownload(crawler.outputParts.full, "full")
                     }
                     disabled={!crawler.outputParts.full}
-                    className="flex items-center justify-center gap-2 px-3 py-2 border border-gray-700 bg-gray-800/50 hover:bg-gray-800 active:bg-gray-700 rounded-lg text-xs font-medium text-gray-300 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="flex items-center justify-center gap-2 px-3 py-2 border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800/50 hover:bg-gray-50 dark:hover:bg-gray-800 active:bg-gray-100 dark:active:bg-gray-700 rounded-lg text-xs font-medium text-gray-700 dark:text-gray-300 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <Download className="w-3.5 h-3.5" /> Download All
                   </button>
                 </div>
               </div>
 
-              <div className="flex-1 relative bg-gray-950 overflow-y-auto p-4 scrollbar-thin scrollbar-thumb-gray-800">
+              <div className="flex-1 relative bg-gray-50 dark:bg-gray-950 overflow-y-auto p-3 md:p-4 scrollbar-thin scrollbar-thumb-gray-200 dark:scrollbar-thumb-gray-800">
                 {crawler.errorMsg && (
-                  <div className="mb-4 bg-red-950/30 border border-red-500/30 p-4 rounded-lg flex items-center gap-3">
-                    <AlertCircle className="w-5 h-5 text-red-500 flex-shrink-0" />
+                  <div className="mb-4 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-500/30 p-4 rounded-lg flex items-center gap-3">
+                    <AlertCircle className="w-5 h-5 text-red-600 dark:text-red-500 flex-shrink-0" />
                     <div className="flex-1">
-                      <h3 className="text-red-200 text-sm font-semibold">
+                      <h3 className="text-red-800 dark:text-red-200 text-sm font-semibold">
                         Ingest Failed
                       </h3>
-                      <p className="text-red-300/70 text-xs">
+                      <p className="text-red-600 dark:text-red-300/70 text-xs">
                         {crawler.errorMsg}
                       </p>
                     </div>
                     <button
                       onClick={() => crawler.setErrorMsg("")}
-                      className="text-xs text-red-400 hover:text-red-300 underline"
+                      className="text-xs text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 underline"
                     >
                       Dismiss
                     </button>
                   </div>
                 )}
                 {!crawler.outputParts.full && !crawler.errorMsg ? (
-                  <div className="h-full flex flex-col items-center justify-center text-gray-700 p-8 text-center min-h-[400px]">
-                    <div className="w-16 h-16 bg-gray-900 rounded-full flex items-center justify-center mb-4 border border-gray-800">
+                  <div className="h-full flex flex-col items-center justify-center text-gray-500 dark:text-gray-700 p-8 text-center min-h-[400px]">
+                    <div className="w-16 h-16 bg-white dark:bg-gray-900 rounded-full flex items-center justify-center mb-4 border border-gray-200 dark:border-gray-800">
                       <Scissors className="w-8 h-8 opacity-20" />
                     </div>
                     <p className="max-w-xs text-sm">
